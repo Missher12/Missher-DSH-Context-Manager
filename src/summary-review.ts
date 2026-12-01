@@ -3,7 +3,9 @@ import type { CheckpointValue } from './checkpoint.ts'
 export type CheckpointField = keyof CheckpointValue
 const FIELDS = ['goal', 'constraints', 'completed', 'pending', 'evidence', 'next', 'uncertainties'] as const satisfies readonly CheckpointField[]
 const MAX_ANCHORS = 40
-const normalize = (value: string) => value.replace(/\s+/gu, ' ').trim()
+const quotedPath = /(?<quote>["'`])(?<quotedPath>\/[^"'\r\n`<>]{1,240})\k<quote>/gu
+const clauseWhitespace = new RegExp([quotedPath.source, /\s+/.source].join('|'), 'gu')
+const normalize = (value: string) => value.trim().replace(clauseWhitespace, part => /^\s/u.test(part) ? ' ' : part)
 const values = (checkpoint: CheckpointValue, field: CheckpointField): string[] => {
   const value = checkpoint[field]
   return typeof value === 'string' ? [value] : value
@@ -50,84 +52,83 @@ export function previousAppliedCheckpoint<T extends { id: string; kind: string; 
     .sort((a, b) => a.checkpointSeq! - b.checkpointSeq!).at(-1) ?? null
 }
 
-export interface RetentionSource { id: string; text: string }
+export interface RetentionSource { id: string; text: string; complete?: boolean }
 export interface RetentionEvidenceItem { text: string; sourceIds: string[]; status: 'found' | 'review' }
 
-type Anchor = { text: string; kind: 'path' | 'version' | 'date' | 'percent' | 'clause'; atoms: Anchor[] }
-function anchorsIn(text: string): Anchor[] {
-  const candidates: Anchor[] = []
-  const add = (value: string, kind: Anchor['kind']) => {
-    const normalized = normalize(value)
-    if (normalized.length >= 3 && !candidates.some(candidate => candidate.text === normalized && candidate.kind === kind)) {
-      candidates.push({ text: normalized, kind, atoms: [] })
+type Anchor = { text: string; kind: 'path' | 'version' | 'date' | 'percent' | 'clause' }
+const constraint = /(?:必须|不得|不允许|不能|不要|保留|仅限|只能|待完成|未完成|待办|TODO|MUST(?: NOT)?|DO NOT|KEEP|PENDING|已完成|已验证|已验收|结论|结果为)/iu
+// Consume whole literals before recognizing sentence punctuation. A quoted path can contain spaces.
+const tokens = new RegExp([
+  quotedPath.source,
+  /(?<path>(?<![\p{L}\p{N}._~%:@+\/-])(?:[A-Za-z]:)?\/(?:[\p{L}\p{N}._~%:@+!-]+\/)+[\p{L}\p{N}._~%:@+!-]*[\p{L}\p{N}_~%:@+-])/u.source,
+  /(?<version>(?<![A-Za-z0-9_.])v\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?![A-Za-z0-9_]|\.[A-Za-z0-9]))/.source,
+  /(?<date>\b\d{4}-\d{2}-\d{2}(?![A-Za-z0-9]))/.source,
+  /(?<percent>(?<![A-Za-z0-9.+−-])[+−-]?\d+(?:\.\d+)?%(?![A-Za-z0-9]))/.source,
+  /(?<end>[。！？；;\n]+|[.!?]+(?=\s|$))/.source,
+].join('|'), 'gu')
+
+function literalEvidence(text: string, complete = true) {
+  const atoms: Anchor[] = []
+  let sentenceAtoms: Anchor[] = []
+  let start = 0
+  let omitted = false
+  function finish(end: number) {
+    const clause = normalize(text.slice(start, end))
+    atoms.push(...sentenceAtoms)
+    sentenceAtoms = []
+    if (constraint.test(clause)) {
+      // A shortened constraint can contradict its missing suffix. Never mark its prefix as retained.
+      if (clause.length <= 240) atoms.push({ text: clause, kind: 'clause' })
+      else omitted = true
     }
   }
-  // Quoted/backtick paths preserve common local paths containing CJK or spaces.
-  for (const match of text.matchAll(/["'`](\/(?:[^"'`<>\r\n]{1,240}))["'`]/gu)) add(match[1]!, 'path')
-  for (const match of text.matchAll(/(?:[A-Za-z]:)?\/[\p{L}\p{N}._~%:@+-]+(?:\/[\p{L}\p{N}._~%:@+-]+)+/gu)) add(match[0], 'path')
-  for (const match of text.matchAll(/(?:\bv\d+(?:\.\d+){1,3}|\b\d{4}-\d{2}-\d{2}|(?<![0-9.])[-+−]?\d+(?:\.\d+)?%)/gu)) {
-    const kind = match[0]!.endsWith('%') ? 'percent' : match[0]!.startsWith('v') ? 'version' : 'date'
-    add(match[0]!, kind)
-  }
-  const clauses = text.split(/(?<=[。！？.!?；;\n])/u).map(value => value.trim()).filter(Boolean)
-  for (const clause of clauses) {
-    if (/(?:必须|不得|不允许|不能|不要|保留|仅限|只能|待完成|未完成|待办|TODO|MUST(?: NOT)?|DO NOT|KEEP|PENDING|已完成|已验证|已验收|结论|结果为)/iu.test(clause)) {
-      const value = clause.slice(0, 240).replace(/[。！？.!?；;\s]+$/u, '')
-      const item = { text: normalize(value), kind: 'clause' as const, atoms: [] as Anchor[] }
-      for (const atom of anchorsInWithoutClauses(value)) item.atoms.push(atom)
-      if (!candidates.some(candidate => candidate.text === item.text && candidate.kind === item.kind)) candidates.push(item)
+  for (const match of text.matchAll(tokens)) {
+    const group = match.groups!
+    if (group.end) {
+      if (!complete && match.index + match[0].length === text.length && group.end.endsWith('.')) break
+      finish(match.index)
+      start = match.index + match[0].length
+    } else {
+      const kind = group.quotedPath || group.path ? 'path' : group.version ? 'version' : group.date ? 'date' : 'percent'
+      sentenceAtoms.push({ text: group.quotedPath ?? match[0], kind })
     }
   }
-  return candidates
+  if (complete) finish(text.length)
+  return { atoms, omitted }
 }
 
-function anchorsInWithoutClauses(text: string): Anchor[] {
-  const candidates: Anchor[] = []
-  for (const match of text.matchAll(/["'`](\/(?:[^"'`<>\r\n]{1,240}))["'`]/gu)) candidates.push({ text: normalize(match[1]!), kind: 'path', atoms: [] })
-  for (const match of text.matchAll(/(?:[A-Za-z]:)?\/[\p{L}\p{N}._~%:@+-]+(?:\/[\p{L}\p{N}._~%:@+-]+)+/gu)) candidates.push({ text: normalize(match[0]!), kind: 'path', atoms: [] })
-  for (const match of text.matchAll(/(?:\bv\d+(?:\.\d+){1,3}|\b\d{4}-\d{2}-\d{2}|(?<![0-9.])[-+−]?\d+(?:\.\d+)?%)/gu)) {
-    const kind = match[0]!.endsWith('%') ? 'percent' : match[0]!.startsWith('v') ? 'version' : 'date'
-    candidates.push({ text: match[0]!, kind, atoms: [] })
-  }
-  return candidates
-}
-
-function exactAtom(text: string, anchor: Anchor): boolean {
-  let index = text.indexOf(anchor.text)
-  const pathCharacter = /[\p{L}\p{N}._~%:@+\-/]/u
-  // Chinese prose may touch numeric anchors directly; only adjacent ASCII
-  // identifier characters can extend the number/version token.
-  const wordCharacter = /[A-Za-z0-9.]/u
-  const signCharacter = /[+\-−]/u
-  while (index >= 0) {
-    const before = index > 0 ? text[index - 1]! : ''
-    const afterIndex = index + anchor.text.length
-    const after = afterIndex < text.length ? text[afterIndex]! : ''
-    const boundary = anchor.kind === 'path' ? pathCharacter : wordCharacter
-    const signedPercent = anchor.kind === 'percent' && !!before && signCharacter.test(before)
-    if (!signedPercent && (!before || !boundary.test(before)) && (!after || !boundary.test(after))) return true
-    index = text.indexOf(anchor.text, index + 1)
-  }
-  return false
-}
-
-function foundIn(text: string, anchor: Anchor): boolean {
-  if (anchor.kind === 'path' || anchor.kind === 'version' || anchor.kind === 'date' || anchor.kind === 'percent') return exactAtom(text, anchor)
-  return text.includes(anchor.text) && anchor.atoms.every(atom => exactAtom(text, atom))
-}
-
-/** Conservative literal evidence only. A miss is a prompt to review, never a failed summary. */
+/** Compare whole normalized literals within individual fields; a miss only requests review. */
 export function reviewRetentionEvidence(summary: CheckpointValue, sources: readonly RetentionSource[], sourcesComplete = true) {
-  const summaryText = FIELDS.flatMap(field => values(summary, field)).map(normalize).join('\n')
-  const byAnchor = new Map<string, { anchor: Anchor; ids: Set<string> }>()
-  for (const source of sources) for (const anchor of anchorsIn(source.text)) {
-    const key = `${anchor.kind}:${anchor.text}`
-    const held = byAnchor.get(key) ?? { anchor, ids: new Set<string>() }
-    held.ids.add(source.id); byAnchor.set(key, held)
+  const key = (anchor: Anchor) => `${anchor.kind}:${anchor.text}`
+  const fields = FIELDS.flatMap(field => values(summary, field))
+  const retained = new Set(fields.flatMap(text => literalEvidence(text).atoms.map(key)))
+  // A source can quote a path containing spaces while the summary repeats it unquoted.
+  function pathInField(path: string) {
+    const continuation = /[\p{L}\p{N}._~%:@+\/-]/u
+    return fields.some(field => {
+      const text = field.replace(quotedPath, '\n')
+      for (let i = text.indexOf(path); i >= 0; i = text.indexOf(path, i + 1)) {
+        const end = i + path.length
+        if (!continuation.test(text[i - 1] ?? '') && /^(?:$|[，。！？；,;!?]|\.(?:\s|$))/u.test(text.slice(end))) return true
+      }
+      return false
+    })
   }
-  const all = [...byAnchor.entries()]
-  const scanComplete = sources.length > 0 && sourcesComplete && all.length <= MAX_ANCHORS
-  const items: RetentionEvidenceItem[] = all.slice(0, MAX_ANCHORS).map(([, { anchor, ids }]) => ({ text: anchor.text,
-    sourceIds: [...ids], status: foundIn(summaryText, anchor) ? 'found' : 'review' }))
+  const evidence = new Map<string, { anchor: Anchor; ids: Set<string> }>()
+  let scanComplete = sources.length > 0 && sourcesComplete
+  for (const source of sources) {
+    const { atoms, omitted } = literalEvidence(source.text, source.complete)
+    if (omitted || source.complete === false) scanComplete = false
+    for (const anchor of atoms) {
+      const id = key(anchor)
+      const held = evidence.get(id)
+      if (held) held.ids.add(source.id)
+      else if (evidence.size < MAX_ANCHORS) evidence.set(id, { anchor, ids: new Set([source.id]) })
+      else scanComplete = false
+    }
+  }
+  const items: RetentionEvidenceItem[] = [...evidence].map(([id, { anchor, ids }]) => ({
+    text: anchor.text, sourceIds: [...ids], status: retained.has(id) || (anchor.kind === 'path' && anchor.text.includes(' ') && pathInField(anchor.text)) ? 'found' : 'review',
+  }))
   return { scanComplete, scope: 'recognized-literal-anchors-only' as const, items }
 }

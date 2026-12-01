@@ -1058,6 +1058,19 @@ export class ContextEngine extends BasicCompactionEngine {
     const plannedRecoveryRouteHash = routeHashOf({ provider: options.provider, model: options.model,
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }), maxTokens: plannedRecoveryMaxTokens })
     const plan = this.plans.get(agent)!
+    const surface = agent.session.surface.nodes
+    const selected = surface.slice(surface.indexOf(plan.start as SessionSeq), surface.indexOf(plan.end as SessionSeq) + 1)
+    const checkpointIds: string[] = []
+    let userSeq: number | undefined
+    for (const seq of selected) {
+      const event = agent.session.eventAt(seq)
+      if (event?.type !== 'user/message') continue
+      if (event.data.source.kind === 'compact-checkpoint' && 'compactionId' in event.data.source) {
+        checkpointIds.push(String(event.data.source.compactionId))
+      } else if (event.data.source.kind === 'user' && event.surfaceOp === 'append') {
+        userSeq = Math.max(userSeq ?? seq, seq)
+      }
+    }
     const sourceAncestors = operations.allRecords(sessionId).flatMap(row => {
       const mayNeedRecovery = row.phase === 'recorded' || row.phase === 'unknown_interrupted'
         || (['known_failed_unapplied', 'generated_uncommitted'].includes(row.phase) && row.usageComplete !== true)
@@ -1089,6 +1102,7 @@ export class ContextEngine extends BasicCompactionEngine {
       || stats.recent.some(row => row.trigger === 'manual' && !bound.has(row.id)))
     const permitInput = { sessionId, sourceHash, sourceWatermark, sourceStart: plan.start, sourceEnd: plan.end,
       ...(sourceAncestors.length ? { sourceAncestors } : {}),
+      ...(userSeq !== undefined && checkpointIds.length ? { continuation: { checkpointIds, userSeq } } : {}),
       recoveryRouteHash: plannedRecoveryRouteHash, freshTokens,
       minNewTokens: Math.max(1024, Math.floor((this.admissions.get(agent)?.budget.hard ?? 100000) * 0.05)),
       requestHash, routeHash: routeHashOf(options), purpose, trigger, compactionId, legacy, unboundManual,
@@ -1118,7 +1132,7 @@ export class ContextEngine extends BasicCompactionEngine {
           if (target) this.registerRecoveryForPlan(agent, options, plan, recoveryIdentity, target)
           else { this.recoveryReaders.get(agent)?.(); this.recoveryReaders.delete(agent) }
         }
-        throw new OperationStateError(preview.reason ?? '当前压缩周期的调用额度或来源状态不可用')
+        throw new OperationStateError(preview.reason ?? '当前压缩周期的调用额度或来源状态不可用', preview.code)
       }
     }
     let row

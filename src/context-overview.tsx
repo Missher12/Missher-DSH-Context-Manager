@@ -1,7 +1,7 @@
 /** Overview cards and the on-demand summary preview for the Context page. */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { ContentPage, ContentRow, Inspection, InspectorApi } from './inspector-types.ts'
+import type { ContentRow, Inspection, InspectorApi } from './inspector-types.ts'
 import type { IdleStatus } from './idle-types.ts'
 import type { Policy } from './policy.ts'
 import type { InspectorText } from './inspector-locales.ts'
@@ -9,7 +9,7 @@ import { composition, contextWindow } from './chart-data.ts'
 import { formatPercent } from './policy.ts'
 import { formatCapacity, formatTokens, formatTime, exactTokens } from './inspector-charts.tsx'
 import { errorText } from './content-reader.tsx'
-import { readStoredCheckpoint } from './checkpoint.ts'
+import { readPage, readPages, readStoredContent, useStoredContent, type StoredContent } from './summary-content.ts'
 import { compareCheckpointValues, reviewRetentionEvidence, type CheckpointField, type RetentionEvidenceItem } from './summary-review.ts'
 
 const clock = (ms: number) => {
@@ -128,7 +128,7 @@ export function StatCards({ data, policy, idle, t }: { data: Inspection; policy:
     <article className="cmv-card cmv-stat" data-stat="used">
       <div className="cmv-stat-head"><span className="cmv-stat-icon" aria-hidden="true">▤</span><h3>{t('currentUsage')}</h3><span className="cmv-chip">{t('estimateShort')}</span></div>
       <div className="cmv-stat-value">{formatCapacity(chart.used)}</div>
-      <p className="cmv-stat-note">{window === null ? t('unknownWindow') : `${formatPercent(chart.used, window)} / ${formatCapacity(window)} Token`}</p>
+      <p className="cmv-stat-note">{window === null ? t('unknownWindow') : `${formatPercent(chart.used, window)} / ${formatCapacity(window)}`}</p>
       <Sparkline points={data.pressureHistory} window={window} t={t}/>
     </article>
     <article className="cmv-card cmv-stat" data-stat="reduction">
@@ -148,97 +148,83 @@ export function StatCards({ data, policy, idle, t }: { data: Inspection; policy:
 export function WindowChips({ data, policy, t }: { data: Inspection | null; policy: Policy | undefined; t: InspectorText }) {
   const window = data && contextWindow(data)
   return <div className="cmv-window-chips">
-    <Tooltip label={t('windowHint')}><span tabIndex={0} className="cmv-chip">{t('window')} {window === null ? '—' : formatCapacity(window)} Token</span></Tooltip>
+    <Tooltip label={t('windowHint')}><span tabIndex={0} className="cmv-chip">{t('window')} {formatCapacity(window)}</span></Tooltip>
     {policy && <><span className="cmv-chip">{t('trigger')} {policy.triggerPercent}%</span><span className="cmv-chip">{t('idle')} {policy.idleMinutes} {t('minuteShort')}</span></>}
   </div>
 }
 
-const MAX_REVIEW_CHARS = 64_000
 const MAX_REVIEW_SOURCES = 24
 const MAX_SOURCE_CHARS = 96_000
-async function readContentForReview(api: InspectorApi, target: string, cutSeq: number, id: string, signal: AbortSignal, maxChars: number) {
-  let page = await api.content({ sessionId: target, cutSeq, id, offset: 0 }, signal)
-  const first = page
-  const chunks = [page.text]
-  let offset = page.nextOffset
-  let readChars = page.text.length
-  while (offset !== null && readChars < maxChars) {
-    signal.throwIfAborted()
-    page = await api.content({ sessionId: target, cutSeq, id, offset }, signal)
-    if (page.offset !== offset) break
-    chunks.push(page.text); readChars += page.text.length; offset = page.nextOffset
-  }
-  const text = chunks.join('')
-  return { text, first, complete: offset === null && text.length === first.totalChars }
-}
 
 type SummaryReview = {
   changes: ReturnType<typeof compareCheckpointValues> | null
   anchors: ReturnType<typeof reviewRetentionEvidence>
   sourceRows: ContentRow[]
-  sourceLimit: boolean
 }
 function summaryFieldLabel(field: CheckpointField, t: InspectorText) {
   const keys = { goal: 'summaryGoal', constraints: 'summaryConstraints', completed: 'summaryCompleted', pending: 'summaryPending', evidence: 'summaryEvidence', next: 'summaryNext', uncertainties: 'summaryUncertainties' } as const
   return t(keys[field])
 }
 
-function SummaryReviewPanel({ entry, previous, target, cutSeq, api, t, onOpen }: { entry: ContentRow; previous: ContentRow | undefined; target: string; cutSeq: number; api: InspectorApi; t: InspectorText; onOpen: (row: ContentRow) => void }) {
+function SummaryReviewPanel({ entry, current, previous, target, cutSeq, api, t, onOpen }: { entry: ContentRow; current: StoredContent | undefined; previous: ContentRow | undefined; target: string; cutSeq: number; api: InspectorApi; t: InspectorText; onOpen: (row: ContentRow) => void }) {
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [review, setReview] = useState<SummaryReview | null>(null)
-  const identity = `${target}:${entry.id}:${previous?.id ?? ''}`
-  const identityRef = useRef(identity)
-  identityRef.current = identity
   useEffect(() => {
-    if (!open) { setLoading(false); setReview(null); setError(''); return }
+    setReview(null); setError('')
+    if (!open || !current) return
     const controller = new AbortController()
-    const identityAtStart = identity
-    const cutAtStart = cutSeq
-    setLoading(true); setReview(null); setError('')
+    const signal = controller.signal
+    setLoading(true)
     void (async () => {
-      const currentContent = await readContentForReview(api, target, cutAtStart, entry.id, controller.signal, MAX_REVIEW_CHARS)
-      if (!currentContent.complete) throw new Error('partial')
-      const currentValue = readStoredCheckpoint(currentContent.text)
+      if (!current.complete) throw new Error('partial')
+      const currentValue = current.checkpoint
       if (!currentValue) throw new Error('unparsed')
       let changes: ReturnType<typeof compareCheckpointValues> | null = null
+      let prior: StoredContent | undefined
       if (previous) {
         try {
-          const previousContent = await readContentForReview(api, target, cutAtStart, previous.id, controller.signal, MAX_REVIEW_CHARS)
-          const previousValue = previousContent.complete ? readStoredCheckpoint(previousContent.text) : null
-          if (previousValue) changes = compareCheckpointValues(previousValue, currentValue)
-        } catch { controller.signal.throwIfAborted() }
+          prior = await readStoredContent(api, { sessionId: target, cutSeq, id: previous.id, offset: 0 }, signal, true)
+          if (prior.checkpoint) changes = compareCheckpointValues(prior.checkpoint, currentValue)
+        } catch { signal.throwIfAborted() }
       }
-      const firstSources = await api.content({ sessionId: target, cutSeq: cutAtStart, id: entry.id, offset: 0, sourceOffset: 0 }, controller.signal)
-      const sourceTotal = firstSources.sources?.total ?? 0
+      const firstSources = current.pages[0]!.sources
+      const sourceTotal = firstSources?.total ?? 0
       const sourceRows: ContentRow[] = []
-      let sourceComplete = firstSources.sources !== undefined
-      let sourceLimit = sourceTotal > MAX_REVIEW_SOURCES
-      for (let offset = 0; offset < Math.min(sourceTotal, MAX_REVIEW_SOURCES); offset += 4) {
-        controller.signal.throwIfAborted()
-        const page = offset === 0 ? firstSources : await api.content({ sessionId: target, cutSeq: cutAtStart, id: entry.id, offset: 0, sourceOffset: offset }, controller.signal)
-        if (!page.sources || page.sources.offset !== offset) { sourceComplete = false; break }
-        sourceRows.push(...page.sources.rows)
+      let sources = firstSources
+      let sourceComplete = !!sources && sourceTotal <= MAX_REVIEW_SOURCES
+      while (sources && sourceRows.length < Math.min(sourceTotal, MAX_REVIEW_SOURCES)) {
+        const next = sources.offset + sources.rows.length
+        if (sources.offset !== sourceRows.length || sources.total !== sourceTotal || next > sourceTotal
+          || (next === sourceTotal ? sources.nextOffset !== null : !sources.rows.length || sources.nextOffset !== next)) break
+        sourceRows.push(...sources.rows.slice(0, MAX_REVIEW_SOURCES - sourceRows.length))
+        if (sources.nextOffset === null || sourceRows.length >= MAX_REVIEW_SOURCES) break
+        sources = (await readPage(api, { sessionId: target, cutSeq, id: entry.id, offset: 0, sourceOffset: sources.nextOffset }, signal)).sources
       }
+      sourceComplete &&= sourceRows.length === sourceTotal
       let remainingChars = MAX_SOURCE_CHARS
-      const sourceTexts: { id: string; text: string }[] = []
+      const sourceTexts: { id: string; text: string; complete: boolean }[] = []
       for (const row of sourceRows) {
-        if (remainingChars <= 0) { sourceComplete = false; sourceLimit = true; break }
-        const source = await readContentForReview(api, target, cutAtStart, row.id, controller.signal, remainingChars)
-        sourceTexts.push({ id: row.id, text: source.text })
-        remainingChars -= source.text.length
-        if (!source.complete) { sourceComplete = false; sourceLimit = true }
+        if (remainingChars <= 0) { sourceComplete = false; break }
+        const cached = row.id === previous?.id ? prior : undefined
+        const first = cached?.pages[0] ?? await readPage(api, { sessionId: target, cutSeq, id: row.id, offset: 0 }, signal)
+        const pages = cached?.complete ? cached.pages : await readPages(api, first, signal, remainingChars)
+        const text = pages.map(page => page.text).join('').slice(0, remainingChars)
+        const complete = text.length === first.totalChars
+        sourceTexts.push({ id: row.id, text, complete })
+        remainingChars -= text.length
+        sourceComplete &&= complete
       }
       const anchors = reviewRetentionEvidence(currentValue, sourceTexts, sourceComplete)
-      if (!controller.signal.aborted && identityRef.current === identityAtStart) setReview({ changes, anchors, sourceRows, sourceLimit })
-    })().catch(reason => { if (!controller.signal.aborted && identityRef.current === identityAtStart) setError(reason instanceof Error && reason.message === 'partial' ? t('summaryPartial') : t('summaryCompareUnavailable')) })
-      .finally(() => { if (!controller.signal.aborted && identityRef.current === identityAtStart) setLoading(false) })
+      if (!signal.aborted) setReview({ changes, anchors, sourceRows })
+    })().catch(reason => { if (!signal.aborted) setError(reason instanceof Error && reason.message === 'partial' ? t('summaryPartial') : t('summaryCompareUnavailable')) })
+      .finally(() => { if (!signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [api, identity, open, t])
+  }, [api, current, cutSeq, entry.id, previous?.id, target, open, t])
   return <div className="cmv-summary-review">
     <div className="cmv-summary-review-actions">
-      <Button size="sm" variant="ghost" aria-expanded={open} onClick={() => setOpen(value => !value)}>{t(previous ? 'summaryCompare' : 'summaryReviewCurrent')}</Button>
+      <Button size="sm" variant="ghost" aria-expanded={open} disabled={!current} onClick={() => setOpen(value => !value)}>{t(previous ? 'summaryCompare' : 'summaryReviewCurrent')}</Button>
       {previous && <Button size="sm" variant="ghost" onClick={() => onOpen(previous)}>{t('viewSummarySources')}</Button>}
     </div>
     {open && <div className="cmv-summary-review-body">
@@ -255,7 +241,7 @@ function SummaryReviewPanel({ entry, previous, target, cutSeq, api, t, onOpen }:
             <span>{item.status === 'found' ? t('summaryAnchorFound') : t('summaryAnchorMissing')}</span><p>{item.text}</p>
             {item.sourceIds.map(id => { const source = review.sourceRows.find(row => row.id === id); return source ? <Button key={id} size="sm" variant="ghost" onClick={() => onOpen(source)}>{source.title} · {t('record')} {source.seq}</Button> : null })}
           </div>)}
-          {(!review.anchors.scanComplete || review.sourceLimit) && <p className="cmv-muted">{t('summarySourceLimit')}</p>}
+          {!review.anchors.scanComplete && <p className="cmv-muted">{t('summarySourceLimit')}</p>}
         </div>
       </>}
     </div>}
@@ -267,50 +253,16 @@ function SummaryReviewPanel({ entry, previous, target, cutSeq, api, t, onOpen }:
  * session and checkpoint identity, so cut polling keeps the same stored summary
  * visible and a stale response can never replace a newer one.
  */
-export function SummaryCard({ entry, previous, target, cutSeq, api, t, onOpen }: { entry: ContentRow | undefined; previous?: ContentRow; target: string; cutSeq: number; api: InspectorApi; t: InspectorText; onOpen: (row: ContentRow) => void }) {
+export function SummaryCard({ entry, previous, target, cutSeq, api, t, onOpen }: { entry: ContentRow | undefined; previous?: ContentRow; target: string; cutSeq: number; api: InspectorApi; t: InspectorText; onOpen: (row: ContentRow, initial?: StoredContent) => void }) {
   const [mode, setMode] = useState<'structured' | 'raw' | 'sources'>('structured')
-  const [page, setPage] = useState<ContentPage | null>(null)
   const [offsets, setOffsets] = useState([0])
   const [sourceOffset, setSourceOffset] = useState(0)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const identity = `${target}:${entry?.id ?? ''}`
-  const identityRef = useRef(identity)
-  identityRef.current = identity
-  const cutRef = useRef(cutSeq)
-  cutRef.current = cutSeq
-  const request = useRef<AbortController | null>(null)
-  useEffect(() => {
-    request.current?.abort()
-    setPage(null); setError(''); setMode('structured'); setOffsets([0]); setSourceOffset(0)
-    if (!entry) { setLoading(false); return }
-    const abort = new AbortController(); request.current = abort
-    setLoading(true)
-    void api.content({ sessionId: target, cutSeq: cutRef.current, id: entry.id, offset: 0 }, abort.signal).then(next => {
-      if (!abort.signal.aborted && identityRef.current === identity) setPage(next)
-    }).catch(reason => { if (!abort.signal.aborted && identityRef.current === identity) setError(errorText(reason, t)) })
-      .finally(() => { if (!abort.signal.aborted && identityRef.current === identity) setLoading(false) })
-    return () => abort.abort()
-  }, [api, entry?.id, identity, t])
-  useEffect(() => () => request.current?.abort(), [])
-  const complete = page !== null && page.offset === 0 && page.nextOffset === null && page.text.length === page.totalChars
-  const value = useMemo(() => (page && complete && mode !== 'raw' ? readStoredCheckpoint(page.text) : null), [complete, mode, page])
-  async function load(offset: number, source: number) {
-    if (!entry) return
-    request.current?.abort()
-    const abort = new AbortController(); request.current = abort
-    const keyAtStart = identityRef.current
-    setLoading(true); setError('')
-    try {
-      const next = await api.content({ sessionId: target, cutSeq: cutRef.current, id: entry.id, offset, ...(source > 0 ? { sourceOffset: source } : {}) }, abort.signal)
-      if (abort.signal.aborted || identityRef.current !== keyAtStart) return
-      setPage(next); setSourceOffset(source)
-    } catch (reason) {
-      if (!abort.signal.aborted && identityRef.current === keyAtStart) setError(errorText(reason, t))
-    } finally {
-      if (!abort.signal.aborted && identityRef.current === keyAtStart) setLoading(false)
-    }
-  }
+  // The parent keys this component by session, checkpoint and historic selection.
+  const [cut] = useState(cutSeq)
+  const offset = mode === 'raw' ? offsets.at(-1)! : 0
+  const { page, stored, error, retry } = useStoredContent(api, target, cut, entry?.id, true, offset, mode === 'sources' ? sourceOffset : 0)
+  const value = stored?.checkpoint
+  const complete = stored?.complete
   const counts = value ? { completed: value.completed.length, pending: value.pending.length, uncertainties: value.uncertainties.length } : null
   const list = (items: readonly string[], limit?: number) => {
     const shown = limit === undefined ? items : items.slice(0, limit)
@@ -321,27 +273,27 @@ export function SummaryCard({ entry, previous, target, cutSeq, api, t, onOpen }:
     {!entry ? <div className="cmv-empty">{t('summaryNoEntry')}</div> : <>
       <div className="cmv-summary-actions">
         <div className="cmv-tabs" role="group" aria-label={t('summaryPanel')}>
-          {([['structured', 'structuredSummary'], ['raw', 'rawSummary'], ['sources', 'sourceOriginals']] as const).map(([id, label]) => <button type="button" key={id} aria-pressed={mode === id} onClick={() => { setMode(id); if (id === 'sources' && page === null) void load(0, 0) }}>{t(label)}</button>)}
+          {([['structured', 'structuredSummary'], ['raw', 'rawSummary'], ['sources', 'sourceOriginals']] as const).map(([id, label]) => <button type="button" key={id} aria-pressed={mode === id} onClick={() => setMode(id)}>{t(label)}</button>)}
         </div>
-        <Button size="sm" variant="ghost" onClick={() => onOpen(entry)}>{t('viewSummarySources')}</Button>
+        <Button size="sm" variant="ghost" onClick={() => onOpen(entry, stored)}>{t('viewSummarySources')}</Button>
       </div>
-      <SummaryReviewPanel key={`${target}:${entry.id}:${previous?.id ?? ''}`} entry={entry} previous={previous} target={target} cutSeq={cutSeq} api={api} t={t} onOpen={onOpen}/>
-      {error && <p className="cmv-error" role="alert">{error}</p>}
-      {page === null && !error && <p className="cmv-muted">{loading ? t('summaryLoading') : t('summaryNoEntry')}</p>}
-      {page !== null && mode === 'structured' && (value
+      <SummaryReviewPanel key={`${target}:${entry.id}:${previous?.id ?? ''}`} entry={entry} current={stored} previous={previous} target={target} cutSeq={cut} api={api} t={t} onOpen={onOpen}/>
+      {error && <p className="cmv-error" role="alert">{errorText(error, t)} <Button size="sm" onClick={retry}>{t('retry')}</Button></p>}
+      {!page && !error && <p className="cmv-muted">{t('summaryLoading')}</p>}
+      {page && mode === 'structured' && (value
         ? <><div className="cmv-summary-preview">
           <div className="cmv-summary-row" data-field="goal"><span>{t('summaryGoal')}</span><p>{value.goal}</p></div>
           <div className="cmv-summary-row" data-field="constraints"><span>{t('summaryConstraints')}</span>{value.constraints.length ? list(value.constraints, 4) : <p className="cmv-muted">{t('noRecordedFacts')}</p>}</div>
           <div className="cmv-summary-row" data-field="next"><span>{t('summaryNext')}</span><p>{value.next}</p></div>
         </div>
-          <div className="cmv-between cmv-summary-counts"><span>{t('completedCount')} {counts!.completed} {t('items')} · {t('pendingCount')} {counts!.pending} {t('items')} · {t('uncertaintyCount')} {counts!.uncertainties} {t('items')}</span><Button size="sm" variant="ghost" onClick={() => onOpen(entry)}>{t('expandAllFields')}</Button></div></>
+          <div className="cmv-between cmv-summary-counts"><span>{t('completedCount')} {counts!.completed} {t('items')} · {t('pendingCount')} {counts!.pending} {t('items')} · {t('uncertaintyCount')} {counts!.uncertainties} {t('items')}</span><Button size="sm" variant="ghost" onClick={() => onOpen(entry, stored)}>{t('expandAllFields')}</Button></div></>
         : <><pre className="cmi-body" tabIndex={0}>{page.text || t('noText')}</pre><p className="cmv-muted">{complete ? t('summaryUnparsed') : t('summaryPartial')}</p></>)}
-      {page !== null && mode === 'raw' && <><pre className="cmi-body" tabIndex={0}>{page.text || t('noText')}</pre>{(offsets.length > 1 || page.nextOffset !== null) && <div className="cmv-pagination"><Button size="sm" disabled={offsets.length === 1} onClick={() => { const next = offsets.slice(0, -1); setOffsets(next); void load(next.at(-1)!, sourceOffset) }}>{t('previousText')}</Button><span>{t('characters')} {exactTokens(page.offset + 1)}–{exactTokens(page.offset + page.text.length)} / {exactTokens(page.totalChars)}</span><Button size="sm" disabled={page.nextOffset === null} onClick={() => { if (page.nextOffset === null) return; setOffsets(current => [...current, page.nextOffset!]); void load(page.nextOffset!, sourceOffset) }}>{t('nextText')}</Button></div>}</>}
-      {page !== null && mode === 'sources' && <div className="cmv-summary-source-block">
+      {page && mode === 'raw' && <><pre className="cmi-body" tabIndex={0}>{page.text || t('noText')}</pre>{(offsets.length > 1 || page.nextOffset !== null) && <div className="cmv-pagination"><Button size="sm" disabled={offsets.length === 1} onClick={() => { setOffsets(current => current.slice(0, -1)) }}>{t('previousText')}</Button><span>{t('characters')} {exactTokens(page.offset + 1)}–{exactTokens(page.offset + page.text.length)} / {exactTokens(page.totalChars)}</span><Button size="sm" disabled={page.nextOffset === null} onClick={() => { if (page.nextOffset === null) return; setOffsets(current => [...current, page.nextOffset!]) }}>{t('nextText')}</Button></div>}</>}
+      {page && mode === 'sources' && <div className="cmv-summary-source-block">
         {page.sources?.rows.length ? (
           <>
-            <div className="cmi-content-list">{page.sources.rows.map(source => <button type="button" key={source.id} onClick={() => onOpen(source)}><span className="cmv-row-title"><strong>{source.title}</strong><b>{formatTokens(source.tokens)} <small>{t('tokens')}</small></b></span><span className="cmv-muted">{t('record')} {source.seq} · {t(source.category)}</span></button>)}</div>
-            {(sourceOffset > 0 || page.sources.nextOffset !== null) && <div className="cmv-pagination"><Button size="sm" disabled={sourceOffset === 0} onClick={() => { void load(0, Math.max(0, sourceOffset - 4)) }}>{t('previousSources')}</Button><span>{sourceOffset + 1}–{sourceOffset + page.sources.rows.length} / {exactTokens(page.sources.total)}</span><Button size="sm" disabled={page.sources.nextOffset === null} onClick={() => { if (page.sources?.nextOffset != null) void load(0, page.sources.nextOffset) }}>{t('nextSources')}</Button></div>}
+            <div className="cmi-content-list">{page.sources.rows.map(source => <button type="button" key={source.id} onClick={() => onOpen(source)}><span className="cmv-row-title"><strong>{source.title}</strong><b>{formatTokens(source.tokens)}</b></span><span className="cmv-muted">{t('record')} {source.seq} · {t(source.category)}</span></button>)}</div>
+            {(sourceOffset > 0 || page.sources.nextOffset !== null) && <div className="cmv-pagination"><Button size="sm" disabled={sourceOffset === 0} onClick={() => { setSourceOffset(Math.max(0, sourceOffset - 4)) }}>{t('previousSources')}</Button><span>{sourceOffset + 1}–{sourceOffset + page.sources.rows.length} / {exactTokens(page.sources.total)}</span><Button size="sm" disabled={page.sources.nextOffset === null} onClick={() => { if (page.sources?.nextOffset != null) setSourceOffset(page.sources.nextOffset) }}>{t('nextSources')}</Button></div>}
           </>
         ) : <p className="cmv-muted">{t('noSources')}</p>}
       </div>}

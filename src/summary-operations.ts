@@ -140,6 +140,8 @@ export interface PermitInput {
   strategyHash?: string
   /** Original failed permit authorizing one deterministic changed-strategy recovery. */
   recoveryFrom?: RecoverySelection
+  /** Effective selected checkpoints and newest verbatim user input, before any replacement. */
+  continuation?: { checkpointIds: readonly string[]; userSeq: number }
   freshTokens: number; minNewTokens: number; purpose: OperationRow['purpose']; trigger: OperationRow['trigger']
   compactionId: string; legacy: readonly ClaimRecord[]; unboundManual: boolean
   confirmation?: {hash:string;model:string;deadline:string;estimatedInput:number}
@@ -340,7 +342,7 @@ export class SummaryOperations {
       }
       if (current.total > 4 || current.primary > 2) refuse('压缩周期已超出安全预算，停止收费')
     }
-    return current
+    return current && { ...current, lastCharged: rows.findLast(row => !('phase' in row) || row.phase !== 'not_dispatched') }
   }
   private decision(input: PermitInput, allowExactForStatus = false) {
     const all = this.allRecords(input.sessionId)
@@ -397,9 +399,18 @@ export class SummaryOperations {
     // Report changed provenance before the broader unresolved-cost gate.
     const provenanceSensitive = same.filter(row => row.phase !== 'not_dispatched')
     if (!allowExactForStatus && provenanceSensitive.some(row => !exact(row))) refuse('旧调用的来源或模型路由已改变，不能自动重发或沿用授权')
+    // A successful checkpoint followed by a new user task can be compacted again
+    // even on a large window. Both must be selected; a new checkpoint seq, a
+    // generated runtime message, or a protected user tail cannot replenish a permit.
+    const last = previous?.lastCharged
+    const continuation = input.continuation
+    const nextUserBatch = input.purpose === 'summary' && last && 'phase' in last && last.phase === 'committed'
+      && last.compactionId !== input.compactionId && continuation !== undefined
+      && continuation.checkpointIds.includes(last.compactionId)
+      && continuation.userSeq > last.sourceWatermark && continuation.userSeq <= input.sourceWatermark
     // Exact retries never open a new cycle, even if a newly numbered checkpoint exists.
     const newCycle = !input.recoveryFrom && (!previous || (!legacySame && same.length === 0 && input.purpose !== 'repair'
-      && input.sourceWatermark > previous.watermark && input.freshTokens >= input.minNewTokens)
+      && input.sourceWatermark > previous.watermark && (input.freshTokens >= input.minNewTokens || nextUserBatch))
     )
     if (!previous && input.purpose === 'repair') refuse('格式修复不能单独开启周期')
     if (!newCycle && previous && (previous.total >= 4 || (input.purpose !== 'repair' && previous.primary >= 2))) {
@@ -461,7 +472,7 @@ export class SummaryOperations {
       && row.expiresAt > Date.now() && !consumed.has(row.authorizationId))
   }
   /** Read-only feasibility check; `claim` immediately re-evaluates under the durable write chain. */
-  preview(input: PermitInput): { available: boolean; reason?: string } {
+  preview(input: PermitInput): { available: boolean; reason?: string; code?: string } {
     try {
       const decision = this.decision(input)
       const grant = decision.unknown ? this.matchingGrant(input) : undefined
@@ -472,7 +483,8 @@ export class SummaryOperations {
       }
       return { available: true }
     } catch (error) {
-      return { available: false, reason: error instanceof Error ? error.message : String(error) }
+      return { available: false, reason: error instanceof Error ? error.message : String(error),
+        ...(error instanceof OperationStateError ? { code: error.code } : {}) }
     }
   }
   /** Refresh status for an engine gate that declines before reaching durable claim(). */

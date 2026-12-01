@@ -449,3 +449,42 @@ test('emergency: actual local.3 read and write cannot erase independent rescue c
  assert.equal(ops.emergencyStatus('subject').used,true);assert.equal(ops.allRecords('subject').length,3)
  assert.throws(()=>ops.prepareEmergency(input()));await ops.close()
 })
+
+test('continuation proof requires the latest committed checkpoint and selected newer user work', async t => {
+  const h = await harness(t), ops = await h.boot()
+  const settle = async candidate => {
+    const row = await ops.claim(candidate)
+    await ops.settle('subject', row.operationId, 'committed')
+    return row
+  }
+  await settle(input('first', { compactionId: 'one' }))
+  await settle(input('second', { compactionId: 'two', sourceWatermark: 110 }))
+  const candidate = input('third', { sourceWatermark: 120, freshTokens: 10, compactionId: 'three',
+    continuation: { checkpointIds: ['two'], userSeq: 115 } })
+  for (const mutation of [
+    { continuation: undefined }, { continuation: { checkpointIds: ['one'], userSeq: 115 } },
+    { continuation: { checkpointIds: ['two'], userSeq: 110 } },
+    { continuation: { checkpointIds: ['two'], userSeq: 121 } },
+    { compactionId: 'two' }, { purpose: 'recovery' },
+  ]) {
+    const attempt = { ...candidate, ...mutation }
+    assert.equal(ops.preview(attempt).code, 'budget_exhausted')
+    await assert.rejects(ops.claim(attempt), e => e.code === 'budget_exhausted')
+  }
+  await assert.rejects(ops.claim({ ...candidate, requestHash: hash('second') }), /已经提交/)
+  const cancelled = await ops.claim(input('not-sent', { purpose: 'repair', compactionId: 'not-sent', sourceWatermark: 110 }))
+  await ops.settle('subject', cancelled.operationId, 'not_dispatched')
+  const row = await settle(candidate)
+  assert.deepEqual([row.cycle, row.ordinal], [2, 1])
+})
+
+test('a selected user message and checkpoint cannot promote an unresolved operation to committed', async t => {
+  const h = await harness(t), ops = await h.boot()
+  const first = await ops.claim(input('unknown', { compactionId: 'prior' }))
+  await ops.settle('subject', first.operationId, 'unknown_interrupted')
+  const next = input('new-task', { sourceWatermark: 130, freshTokens: 10, compactionId: 'next',
+    continuation: { checkpointIds: ['prior'], userSeq: 120 } })
+  assert.equal(ops.preview(next).available, false)
+  await assert.rejects(ops.claim(next), /未知费用|未知调用/)
+  assert.equal(ops.records('subject').length, 1)
+})

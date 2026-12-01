@@ -341,12 +341,8 @@ export function parseCheckpoint(raw: string): CheckpointValue {
  * null instead of a guessed structure.
  */
 export function readStoredCheckpoint(text: string): CheckpointValue | null {
-  const marker = text.indexOf('Checkpoint sections: context-manager/3\n')
-  let body = marker < 0 ? text : text.slice(marker)
-  if (marker > 0 && text.slice(0, marker).trimEnd().endsWith('<compacted-summary>')) {
-    body = body.replace(/\n+<\/compacted-summary>\s*$/u, '')
-  }
-  try { return parseCheckpoint(body) } catch { return null }
+  const wrapper = /^(?:This is an automatically generated checkpoint[^\r\n]*\r?\n\s*)?<compacted-summary>\r?\n([\s\S]*)\r?\n<\/compacted-summary>\s*$/u.exec(text.trimStart())
+  try { return parseCheckpoint(wrapper?.[1] ?? text) } catch { return null }
 }
 
 /**

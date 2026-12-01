@@ -75,3 +75,36 @@ test('the prior comparison checkpoint is the nearest earlier applied summary onl
   assert.equal(previousAppliedCheckpoint(entries, 20)?.id, 'previous')
   assert.equal(previousAppliedCheckpoint(entries, 3), null)
 })
+
+test('review checks entire Chinese and English clauses and whole version, path and percentage tokens', () => {
+  const statuses = (original, constraints) => Object.fromEntries(reviewRetentionEvidence(checkpoint({ constraints }), [{ id: 'event:1', text: original }]).items.map(item => [item.text, item.status]))
+  const changed = statuses('必须保留 v1.2.3 和 15 分钟闲置规则。', ['必须保留 v1.9.9，改成 5 分钟。'])
+  assert.deepEqual(changed, { 'v1.2.3': 'review', '必须保留 v1.2.3 和 15 分钟闲置规则': 'review' })
+  const path = 'Must keep `/tmp/project/config.json` at 7.5%.'
+  assert.deepEqual(statuses(path, [path]), { '/tmp/project/config.json': 'found', '7.5%': 'found', [path.slice(0, -1)]: 'found' })
+  assert.equal(statuses('Keep v1.2.3.', ['Keep v1.2.3-rc.1.'])['v1.2.3'], 'review')
+  assert.equal(statuses('Keep /tmp/a/b.', ['a/tmp/a/b'])['/tmp/a/b'], 'review')
+  assert.equal(statuses('Keep /tmp/file.', ['https://example.com/tmp/file'])['/tmp/file'], 'review')
+  assert.equal(statuses('Keep `/tmp/old dir/a`.', ['Keep `/tmp/old dir/a extra`.'])['/tmp/old dir/a'], 'review')
+  const compared = compareCheckpointValues(checkpoint({ constraints: ['Keep `/tmp/two  spaces.txt`.'] }), checkpoint({ constraints: ['Keep `/tmp/two spaces.txt`.'] }))
+  assert.equal(compared.missing.length, 1)
+  assert.equal(compared.added.length, 1)
+  const spaced = statuses('Keep `/tmp/two  spaces.txt`.', ['Keep `/tmp/two spaces.txt`.'])
+  assert.deepEqual(spaced, { '/tmp/two  spaces.txt': 'review', 'Keep `/tmp/two  spaces.txt`': 'review' })
+  assert.equal(statuses('Keep /tmp/foo.', ['Keep /tmp/foo!bar.'])['/tmp/foo'], 'review')
+  assert.equal(statuses('保留 7%。', ['保留 -7%。'])['7%'], 'review')
+  assert.equal(statuses('必须保持配置。', ['不必须保持配置。'])['必须保持配置'], 'review')
+  assert.equal(statuses('必须保留 27。', ['必须保留 270，其他阶段 27。'])['必须保留 27'], 'review')
+  assert.equal(statuses('Keep /tmp/a.json.', ['Keep /tmp/a.json.bak.', 'Removed /tmp/a.json.'])['Keep /tmp/a.json'], 'review')
+})
+
+test('truncated sources and oversized constraints cannot turn a matching prefix into a retained constraint', () => {
+  const source = '保留 7%。必须保留 v1.'
+  const limited = reviewRetentionEvidence(checkpoint({ constraints: [source] }), [{ id: 'event:1', text: source, complete: false }])
+  assert.equal(limited.scanComplete, false)
+  assert.deepEqual(limited.items.map(item => item.text), ['7%', '保留 7%'])
+  const long = 'Must keep ' + 'a'.repeat(240)
+  const huge = reviewRetentionEvidence(checkpoint({ constraints: [long] }), [{ id: 'event:2', text: long + ' except the old one.' }])
+  assert.equal(huge.scanComplete, false)
+  assert.equal(huge.items.length, 0)
+})

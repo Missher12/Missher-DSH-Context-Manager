@@ -2362,3 +2362,31 @@ for (const target of ['steer', 'followup']) test(`pre-dispatch ${target} handoff
     completed(agent)
   } finally { await ctx.fiber.dispose() }
 })
+
+test('three checkpoint continuations admit newly selected user work below the window growth threshold', async () => {
+  const { ctx, agent, adapter } = await fixture({ contextWindow: 272000 }, {
+    idleEnabled: false, recentTokens: 1000, summaryMaxTokens: 2048,
+  }, [])
+  try {
+    let previousCheckpoint
+    for (const update of ['Initial count: 17', 'Correction: 29 replaces 17', 'Additional task: check the total']) {
+      const source = message(update + '\n' + 'Routine unchanged inventory log. '.repeat(300))
+      agent.followup(source)
+      await agent.whenIdle()
+      completed(agent)
+      agent.followup(message('Waiting for the next instruction.'))
+      await agent.whenIdle()
+      completed(agent)
+      const result = await ctx.compaction.compactNow(agent, new AbortController().signal)
+      assert.ok(result)
+      const input = agent.session.snapshotEvents().find(e => e.type === 'user/message' && e.data.id === source.id)
+      assert.ok(result.shadowedSeqs.includes(input.seq))
+      if (previousCheckpoint !== undefined) assert.ok(result.shadowedSeqs.includes(previousCheckpoint))
+      previousCheckpoint = agent.session.surface.nodes.find(seq => agent.session.eventAt(seq)?.data.source?.compactionId === result.compactionId)
+      assert.ok(previousCheckpoint !== undefined)
+    }
+    assert.deepEqual(ctx.contextManager.summaryOperations.records(String(agent.id)).map(row => [row.cycle, row.ordinal, row.phase]),
+      [[1, 1, 'committed'], [2, 1, 'committed'], [3, 1, 'committed']])
+    assert.equal(adapter.summaries.length, 3)
+  } finally { await ctx.fiber.dispose() }
+})

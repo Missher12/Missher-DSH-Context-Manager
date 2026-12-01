@@ -53,7 +53,7 @@ const { ContextInspectorView, CompactionRecords, CompactionChart, CheckpointBody
 
 const text = value => [{ type: 'text', text: value }]
 const user = value => createUserMessage({ content: text(value), source: { kind: 'user' } })
-function fixture({ metered = false, usage = true } = {}) {
+function fixture({ metered = false, usage = true, latestSummary = 'summary-second', laterInput = 'later input' } = {}) {
   const events = []
   function add(type, data, surfaceOp, sourceEventSeqs) {
     const seq = events.length
@@ -70,12 +70,13 @@ function fixture({ metered = false, usage = true } = {}) {
   const inputs = Array.from({ length: 6 }, (_, index) => add('user/message', user(index ? `source-${index}` : body), 'append'))
   const compact = (id, seqs, direct = true) => {
     const start = add('compaction/start', { compactionId: id, manual: false })
-    const summary = add('compaction/summary', { compactionId: id, summary: `summary-${id}`, shadowedRange: { start: seqs[0], end: seqs.at(-1) }, shadowedSeqs: seqs, shadowedTokenCount: seqs.reduce((sum, seq) => sum + estimateMessage(deriveEventMessage(events[seq])), 0), provider: 'offline', model: 'fixture' })
-    return add('user/message', createUserMessage({ content: text(`summary-${id}`), source: { kind: 'compact-checkpoint', compactionId: id } }),
+    const stored = id === 'second' ? latestSummary : `summary-${id}`
+    const summary = add('compaction/summary', { compactionId: id, summary: stored, shadowedRange: { start: seqs[0], end: seqs.at(-1) }, shadowedSeqs: seqs, shadowedTokenCount: seqs.reduce((sum, seq) => sum + estimateMessage(deriveEventMessage(events[seq])), 0), provider: 'offline', model: 'fixture' })
+    return add('user/message', createUserMessage({ content: text(stored), source: { kind: 'compact-checkpoint', compactionId: id } }),
       { op: 'replace', startSeq: seqs[0], endSeq: seqs.at(-1) }, [start, summary, ...(direct ? seqs : [])])
   }
   const first = compact('first', inputs)
-  const later = add('user/message', user('later input'), 'append')
+  const later = add('user/message', user(laterInput), 'append')
   const second = compact('second', [first, later])
   return { events, inputs, first, second, later, body, add, compact }
 }
@@ -156,6 +157,54 @@ test('recent compaction opens its archived summary and original sources only on 
     await act(async () => document.querySelector('.cmv-checkpoint-reader .cmv-summary-source .cmi-content-list > button').click())
     assert.equal(reads.at(-1).id, `event:${f.inputs[0]}`)
     assert.match(document.querySelector('.cmv-checkpoint-reader .cmi-body').textContent, /^aaa/)
+  } finally {
+    await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document
+  }
+})
+
+test('the full inspector reads a long applied checkpoint once across a real surrogate-safe RPC boundary', async t => {
+  const source = '必须保留 v1.2.3 和 15 分钟闲置规则。'
+  const constraint = '必须保留 v1.9.9，改成 5 分钟。'
+  const wrapped = padding => {
+    const value = { goal: '继续任务', next: '复查', completed: [], constraints: [constraint], pending: [], uncertainties: [], evidence: [padding + '🧭 /tmp/check/report.json'] }
+    return 'This is an automatically generated checkpoint.\n\n<compacted-summary>\n\n' +
+      formatCheckpointValue(value, { sessionId: 'read-only', compactionId: 'second' }) + '\n\n</compacted-summary>'
+  }
+  const body = wrapped('x'.repeat(15999 - wrapped('').indexOf('🧭')))
+  const f = fixture({ latestSummary: body, laterInput: source })
+  const host = await service(t, f.events)
+  const calls = []
+  const api = {
+    inspect: (q, signal) => host.api.inspect(q, signal),
+    idleStatus: async () => ({ status: 'off', message: '', dueAt: null }),
+    content: (q, signal) => { calls.push(q); return host.api.content(q, signal) },
+  }
+  const dom = new JSDOM('<div id="root"></div>')
+  globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const root = createRoot(document.getElementById('root'))
+  const formState = { revision: 1, value: undefined }
+  const form = { subscribe: () => () => {}, getSnapshot: () => formState }
+  const pulse = { subscribe: () => () => {}, getSnapshot: () => 0 }
+  const click = label => act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === label).click())
+  try {
+    await act(async () => root.render(React.createElement(ContextInspectorView, { target: 'read-only', form, api, pulse })))
+    await act(async () => new Promise(resolve => setTimeout(resolve, 230)))
+    assert.deepEqual(calls.map(q => [q.id, q.offset]), [[`event:${f.second}`, 0], [`event:${f.second}`, 15999]])
+    assert.equal(document.querySelector('.cmv-summary-preview [data-field="constraints"] li').textContent, constraint)
+    await click('展开全部 7 项')
+    assert.equal(document.querySelectorAll('.cmv-checkpoint-reader [data-field]').length, 7)
+    assert.equal(document.querySelector('.cmv-checkpoint-reader .cmi-body').textContent, body)
+    await click('原始摘要'); await click('下一段')
+    assert.equal(document.querySelector('.cmv-summary > .cmi-body').textContent, body.slice(15999))
+    await click('结构化摘要')
+    assert.ok(document.querySelector('.cmv-summary-preview'))
+    assert.equal(calls.length, 2, 'raw navigation and full reader reuse the exact pages')
+    await click('对照上次已应用摘要')
+    assert.equal(calls.filter(q => q.id === `event:${f.second}`).length, 2, 'review reuses the parsed value and original source index')
+    assert.equal(calls.filter(q => q.id === `event:${f.first}`).length, 1, 'the previous checkpoint is also a source and is only read once')
+    const statuses = [...document.querySelectorAll('[data-anchor-status]')].map(row => [row.querySelector('p').textContent, row.dataset.anchorStatus])
+    assert.ok(statuses.some(([text, status]) => text === source.slice(0, -1) && status === 'review'))
+    assert.ok(statuses.every(([text]) => text !== '必须保留 v1'))
   } finally {
     await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document
   }
@@ -351,6 +400,10 @@ test('summary reading shows exact structured fields and preserves raw or partial
     assert.equal(document.querySelector('.cmi-body').textContent, wrapped, 'the full stored wrapper remains in the original text')
     await render(wrapped + '\nUnexpected trailing text', true)
     assert.equal(document.querySelector('.cmv-checkpoint-fields'), null, 'unknown trailing data is not silently discarded')
+    await render('User notes about a previous result.\n' + checkpoint, true)
+    assert.equal(document.querySelector('.cmv-checkpoint-fields'), null, 'a marker inside ordinary text is not an applied structured body')
+    await render(wrapped.replace('</compacted-summary>', ''), true)
+    assert.equal(document.querySelector('.cmv-checkpoint-fields'), null, 'an unterminated host wrapper stays raw')
     await render(raw, false)
     assert.equal(document.querySelector('.cmv-checkpoint-fields'), null, 'a page fragment is never presented as the complete summary')
     assert.equal(document.querySelector('.cmi-body').textContent, raw)
@@ -441,7 +494,7 @@ test('real DOM reads four source links on demand in the same panel, cancels old 
     const original = reads.at(-1)
     assert.equal(original.query.id, 'event:5'); assert.equal(original.query.offset, 0)
     assert.equal(document.querySelectorAll('.cmv-reader').length, 1); assert.equal(document.querySelector('.cmi-body'), null)
-    await reply(original, 'first original page', 16000); await click('下一段')
+    await reply(original, 'first original page'.padEnd(16000, ' '), 16000); await click('下一段')
     const delayed = reads.at(-1); assert.equal(delayed.query.offset, 16000)
     await click('返回上一级摘要'); assert.equal(delayed.signal.aborted, true)
     await reply(delayed, 'late original page'); assert.ok(!document.body.textContent.includes('late original page'))

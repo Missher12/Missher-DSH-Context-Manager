@@ -272,12 +272,11 @@ test('absolute: an oversized protected floor stops before spending on a useless 
   } finally { await ctx.fiber.dispose() }
 })
 
-test('idle: completed history compacts below the old percentage floor with or without an absolute budget', { timeout: 8000 }, async t => {
-  // The seed sits just below 200k, the final assistant reply pushes the
-  // completed turn above it: the pre-request gate stays quiet. Idle compaction
-  // ignores the legacy 95% floor with either absolute-budget setting.
-  for (const absolute of [true, false]) {
-    const { ctx, adapter, agent } = await fixture({ bigResponse: true }, { ...(absolute ? ABSOLUTE : {}), idleEnabled: true, idleMinutes: 1, idleMinPercent: 95, triggerPercent: 95, earlyPercent: 0, safetyPercent: 1 }, await seedAt(199900))
+// The ordinary request starts below 200k and its reply pushes the completed
+// turn over 200k. Idle compaction ignores the legacy 95% floor in both modes.
+for (const [mode, policy] of [['with an absolute budget', ABSOLUTE], ['without an absolute budget', {}]]) {
+  test(`idle: completed history compacts below the old percentage floor ${mode}`, { timeout: 8000 }, async t => {
+    const { ctx, adapter, agent } = await fixture({ bigResponse: true }, { ...policy, idleEnabled: true, idleMinutes: 1, idleMinPercent: 95, triggerPercent: 95, earlyPercent: 0, safetyPercent: 1 }, await seedAt(199900))
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
     try {
       agent.followup(message()); await agent.whenIdle()
@@ -288,5 +287,5 @@ test('idle: completed history compacts below the old percentage floor with or wi
       assert.equal(ctx.contextManager.idleStatus(agent.id).status, 'completed')
       assert.equal(adapter.summaries.length, 1)
     } finally { t.mock.timers.reset(); await ctx.fiber.dispose() }
-  }
-})
+  })
+}

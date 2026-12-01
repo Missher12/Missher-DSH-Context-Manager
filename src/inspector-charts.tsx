@@ -35,7 +35,7 @@ export function ContextComposition({ data, policy, stale = false, t, onGroup }: 
   const isGroup = (id: typeof chart.slices[number]['id']): id is ContextGroup => id !== 'free' && id !== 'other' && id !== 'reserve' && id !== 'unknown-space'
   const name = (id: typeof chart.slices[number]['id']) => id === 'unknown-space' ? t('unknownSpace') : t(id as InspectorLocaleKey)
   const hint = (slice: typeof chart.slices[number]) => slice.id === 'reserve' ? `${t('reserveHint')} ${t('gate')} ${formatPercent(chart.limit,chart.window)}` : slice.id === 'free' ? t(chart.limit === null ? 'availableHint' : 'freeHint') : slice.id === 'summary' ? t('summaryHint') : slice.id === 'unknown-space' ? t('unknownSpaceHint') : ''
-  const sliceLabel = (slice: typeof chart.slices[number]) => `${name(slice.id)} ≈ ${formatTokens(slice.value)} ${t('tokens')} · ${formatPercent(slice.value,chart.window)}${hint(slice) ? ` · ${hint(slice)}` : ''}`
+  const sliceLabel = (slice: typeof chart.slices[number]) => `${name(slice.id)} ≈ ${exactTokens(slice.value)} ${t('tokens')} · ${formatPercent(slice.value,chart.window)}${hint(slice) ? ` · ${hint(slice)}` : ''}`
   const slices = chart.slices
   const free = slices.find(slice => slice.id === 'free') ?? null
   const reserve = slices.find(slice => slice.id === 'reserve') ?? null
@@ -49,14 +49,14 @@ export function ContextComposition({ data, policy, stale = false, t, onGroup }: 
     cursor = next
   }
   const reading = [
-    { id: 'used' as const, label: t('used'), value: chart.used, known: true, share: formatPercent(chart.used, window), title: `${t('used')} ≈ ${formatTokens(chart.used)} ${t('tokens')} · ${formatPercent(chart.used, window)}` },
+    { id: 'used' as const, label: t('used'), value: chart.used, known: true, share: formatPercent(chart.used, window), title: `${t('used')} ≈ ${exactTokens(chart.used)} ${t('tokens')} · ${formatPercent(chart.used, window)}` },
     { id: 'free' as const, label: t('free'), value: free?.value ?? null, known: free !== null, share: free === null ? t('valueUnknown') : formatPercent(free.value, window), title: free === null ? t('freeUnknown') : sliceLabel(free) },
     { id: 'reserve' as const, label: t('reserve'), value: reserve?.value ?? null, known: reserve !== null, share: reserve === null ? t('valueUnknown') : formatPercent(reserve.value, window), title: reserve === null ? t('reserveUnknown') : `${t('reserveTooltip')} · ${t('gate')} ${formatPercent(chart.limit, window)}` },
   ]
   return <article className="cmv-card cmv-composition">
     <div className="cmv-heading"><div className="cmv-context-title"><h3>{t('compositionTitle')}</h3>{data.model && <Tooltip label={`${t('effort')} ${data.model.effort ?? '—'}`}><span tabIndex={0} className="cmv-muted cmv-model">{data.model.provider} / {data.model.model}</span></Tooltip>}</div><span className="cmv-muted">{stale ? t('lastRead') : <><span className="cmv-composition-current">{t('current')} · </span>{t('estimateShort')}</>}</span></div>
     <div className="cmv-composition-line">
-      <Tooltip label={`${t('used')} ≈ ${formatTokens(chart.used)} ${t('tokens')} · ${t('windowBasis')} ${window === null ? t('unknownWindow') : `${formatCapacity(window)} ${t('tokens')}`}`}><div tabIndex={0} className="cmv-number"><strong>≈ {formatTokens(chart.used)} {t('tokens')}</strong><span>/ {window === null ? `— ${t('tokens')}` : `${formatCapacity(window)} ${t('tokens')}`}</span><b>{formatPercent(chart.used,window)}</b></div></Tooltip>
+      <Tooltip label={`${t('used')} ≈ ${exactTokens(chart.used)} ${t('tokens')} · ${t('windowBasis')} ${window === null ? t('unknownWindow') : `${exactTokens(window)} ${t('tokens')}`}`}><div tabIndex={0} className="cmv-number"><strong>≈ {formatTokens(chart.used)}</strong><span>/ {formatCapacity(window)}</span><b>{formatPercent(chart.used,window)}</b></div></Tooltip>
       <div className="cmv-capacity-readout" role="group" aria-label={t('capacity')}>
         {reading.map(item => <span key={item.id} data-slice={item.id} data-value={item.known && item.value !== null ? item.value : 'unknown'} title={item.title}>
           {item.known ? <i data-color={item.id}/> : <i data-unknown-color={item.id}/>}
@@ -68,13 +68,13 @@ export function ContextComposition({ data, policy, stale = false, t, onGroup }: 
     </div>
     <div className="cmv-capacity-track">
       <div className="cmv-stack cmv-capacity-stack" role="group" aria-label={t('windowBasis')} data-total={chart.total} data-capacity={window}>
-        {window !== null && slices.filter(slice => slice.value > 0).map(slice => <Tooltip key={slice.id} label={slice.id === 'reserve' ? `${t('reserveTooltip')} · ${formatTokens(slice.value)} ${t('tokens')} · ${formatPercent(slice.value,window)}` : sliceLabel(slice)} side="bottom">
+        {window !== null && slices.filter(slice => slice.value > 0).map(slice => <Tooltip key={slice.id} label={slice.id === 'reserve' ? `${t('reserveTooltip')} · ${exactTokens(slice.value)} ${t('tokens')} · ${formatPercent(slice.value,window)}` : sliceLabel(slice)} side="bottom">
           {isGroup(slice.id) ? <button type="button" data-color={slice.id} style={{ width: `${slice.value / chart.total * 100}%` }} aria-label={sliceLabel(slice)} onClick={() => { if (isGroup(slice.id)) onGroup(slice.id) }}><span className="cmv-segment-label" aria-hidden="true">{formatPercent(slice.value, window)}</span></button> : <span data-color={slice.id} role="img" aria-label={sliceLabel(slice)} style={{ width: `${slice.value / chart.total * 100}%` }} tabIndex={0}><span className="cmv-segment-label" aria-hidden="true">{formatPercent(slice.value, window)}</span></span>}
         </Tooltip>)}
       </div>
     </div>
     <div className="cmv-composition-body">
-      <Tooltip label={t('compositionDonutHint')}><div className="cmv-donut cmv-composition-donut" role="img" aria-label={`${t('contentBasis')} ${formatTokens(usedTotal)} ${t('tokens')}`} style={{ background: usedTotal > 0 ? `conic-gradient(${donutStops.join(',')})` : undefined }}><span><strong>{formatTokens(usedTotal)}</strong><small>{t('contentBasis')}</small></span></div></Tooltip>
+      <Tooltip label={t('compositionDonutHint')}><div className="cmv-donut cmv-composition-donut" role="img" aria-label={`${t('contentBasis')} ${exactTokens(usedTotal)} ${t('tokens')}`} style={{ background: usedTotal > 0 ? `conic-gradient(${donutStops.join(',')})` : undefined }}><span><strong>{formatTokens(usedTotal)}</strong><small>{t('contentBasis')}</small></span></div></Tooltip>
       <ul className="cmv-category-bars">{content.map(item => <li key={item.id} data-cat={item.id}>
         <button type="button" className="cmv-cat-filter" disabled={item.id === 'other'} title={item.id === 'other' ? undefined : t('filterGroupHint')} onClick={() => { if (item.id !== 'other') onGroup(item.id) }}>
           <i data-color={item.id}/><span>{t(item.id as InspectorLocaleKey)}</span>
@@ -194,7 +194,7 @@ function OccupancyTrend({ data, t, onCut }: TrendProps) {
   return <article className="cmv-card cmv-trend"><div className="cmv-heading"><h3>{t('contextChange')}</h3><Tooltip label={t('trendHint')}><span tabIndex={0} className="cmv-muted">{t('estimateShort')}</span></Tooltip></div>
     {known.length === 0 ? <div className="cmv-empty cmv-trend-plot">{t('noTrend')}</div> : <>
       <div className="cmv-trend-plot" ref={plot}>
-        <svg className="cmv-trend-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${t('contextChange')} ${formatTokens(known.at(-1)!.tokens)} ${t('tokens')}`}>
+        <svg className="cmv-trend-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${t('contextChange')} ${exactTokens(known.at(-1)!.tokens)} ${t('tokens')}`}>
           <line x1={PAD_LEFT} y1={y(0).toFixed(1)} x2={width - PAD_RIGHT} y2={y(0).toFixed(1)} className="cmv-trend-base"/>
           {ticks.map(value => <g key={value}>
             <line x1={PAD_LEFT} y1={y(value).toFixed(1)} x2={width - PAD_RIGHT} y2={y(value).toFixed(1)} className={value === window ? 'cmv-trend-top' : 'cmv-trend-tick'}/>
@@ -208,7 +208,7 @@ function OccupancyTrend({ data, t, onCut }: TrendProps) {
             <path d={`M${segment.join(' L')} L${segment.at(-1)!.split(',')[0]},${height - BOTTOM} L${segment[0]!.split(',')[0]},${height - BOTTOM} Z`} className="cmv-trend-area"/>
             <path d={`M${segment.join(' L')}`} className="cmv-trend-line" fill="none"/>
           </g>)}
-          {points.filter(point => point.tokens !== null).map(point => <circle key={point.seq} cx={x(point.time).toFixed(1)} cy={y(point.tokens!).toFixed(1)} r="2.6" className="cmv-trend-point" role="button" tabIndex={0} aria-label={`${t('record')} ${point.seq} ${t(point.kind === 'reply' ? 'reply' : point.kind === 'replace' ? 'replacement' : 'cut')} ${formatTokens(point.tokens)} ${t('tokens')} · ${formatPercent(point.tokens, point.window ?? window)}`} onClick={() => onCut(point.seq)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onCut(point.seq) } }}/>)}
+          {points.filter(point => point.tokens !== null).map(point => <circle key={point.seq} cx={x(point.time).toFixed(1)} cy={y(point.tokens!).toFixed(1)} r="2.6" className="cmv-trend-point" role="button" tabIndex={0} aria-label={`${t('record')} ${point.seq} ${t(point.kind === 'reply' ? 'reply' : point.kind === 'replace' ? 'replacement' : 'cut')} ${exactTokens(point.tokens)} ${t('tokens')} · ${formatPercent(point.tokens, point.window ?? window)}`} onClick={() => onCut(point.seq)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onCut(point.seq) } }}/>)}
         </svg>
       </div>
       <div className="cmv-trend-axis"><span>{axisTime(first)}</span><span>{axisTime(last)}</span></div>
@@ -300,14 +300,14 @@ export function CompactionChart({ data, t, onRecord, onInspect }: { data: Inspec
     {!entry ? <div className="cmv-empty">{t('noAppliedSummary')}</div> : <>
       <div className="cmv-compaction-hero"><div>
         <p className="cmv-muted cmv-segment-note">{t('segmentNote')}</p>
-        {known ? <><div className="cmv-compare"><span>{t('before')}</span><div><i data-color="tool" style={{ width: window === null ? '0%' : `${entry.beforeTokens! / maximum * 100}%` }}/></div><b>{formatTokens(entry.beforeTokens)} <small>{t('tokens')}</small></b></div>
-          <div className="cmv-compare"><span>{t('after')}</span><div><i data-color="summary" style={{ width: window === null ? '0%' : `${entry.afterTokens! / maximum * 100}%` }}/></div><b>{formatTokens(entry.afterTokens)} <small>{t('tokens')}</small></b></div></> : <p className="cmv-muted">{t('unknownUsage')}</p>}
+        {known ? <><div className="cmv-compare"><span>{t('before')}</span><div><i data-color="tool" style={{ width: window === null ? '0%' : `${entry.beforeTokens! / maximum * 100}%` }}/></div><b>{formatTokens(entry.beforeTokens)}</b></div>
+          <div className="cmv-compare"><span>{t('after')}</span><div><i data-color="summary" style={{ width: window === null ? '0%' : `${entry.afterTokens! / maximum * 100}%` }}/></div><b>{formatTokens(entry.afterTokens)}</b></div></> : <p className="cmv-muted">{t('unknownUsage')}</p>}
       </div><div className="cmv-compaction-facts">
         {known && <div className="cmv-reduction-badge" data-delta={delta! > 0 ? 'reduced' : delta! < 0 ? 'increased' : 'unchanged'}><strong>{delta === 0 ? '0' : `${delta! > 0 ? '-' : '+'}${formatTokens(Math.abs(delta!))}`}</strong><span>{delta! > 0 ? t('reduced') : delta! < 0 ? t('increased') : t('unchanged')} · {formatPercent(Math.abs(delta!), window)}</span></div>}
         <dl className="cmv-fact-list">
           <div><dt>{t('sourceRecords')}</dt><dd>{entry.messages === undefined ? '—' : `${entry.messages} ${t('sourceMessages')}`}</dd></div>
           <div><dt>{t('duration')}</dt><dd>{duration}</dd></div>
-          <div><dt>{t('summaryOutput')}</dt><dd>{entry.outputTokens === undefined ? '—' : `${formatTokens(entry.outputTokens)} ${t('tokens')}`}</dd></div>
+          <div><dt>{t('summaryOutput')}</dt><dd>{formatTokens(entry.outputTokens)}</dd></div>
         </dl>
       </div></div>
       {entry.status === 'failed' && <p role="status">{t('committedFailure')}</p>}
@@ -323,8 +323,8 @@ export function CompactionRecords({ data, t, openLatest, onInspect }: { data: In
   return <article className="cmv-card cmv-records"><div className="cmv-heading"><h3>{t('recordList')}</h3>{entries.length > 2 && <Button size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{t(expanded ? 'collapse' : 'allRecords')}</Button>}</div>
     <p className="cmv-muted cmv-timeline-hint">{t('timelineHint')}</p>
     {!entries.length ? <p className="cmv-muted">{t('noCompaction')}</p> : <ol className="cmv-events">{(expanded ? entries : entries.slice(0, 2)).map((entry, index) => <li key={entry.id} data-status={entry.status} data-applied={entry.applied}><details key={`${entry.id}:${index === 0 ? openLatest : 0}`} open={index === 0 && openLatest > 0 ? true : undefined}>
-      <summary><span>{recordTime(entry.startedAt)} · {t(compactionSource(entry, data.historical))}</span><span className="cmv-event-status">{t(entry.status)}</span><span>{entry.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined ? `${formatTokens(entry.beforeTokens)} ${t('tokens')} → ${formatTokens(entry.afterTokens)} ${t('tokens')} · ${formatPercent(entry.afterTokens,entry.beforeTokens)}` : entry.modelCallStatus==='not_dispatched'?t('notDispatched'):t('unknownUsage')}</span></summary>
-      <div className="cmv-record-detail">{entry.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined && <p>{t(entry.beforeTokens >= entry.afterTokens ? 'reduced' : 'increased')} {formatTokens(Math.abs(entry.beforeTokens - entry.afterTokens))} {t('tokens')} · {formatPercent(Math.abs(entry.beforeTokens - entry.afterTokens),entry.beforeTokens)}</p>}<p>{t('segment')} · {t('compactions')} {formatTokens(entry.beforeTokens)} → {formatTokens(entry.afterTokens)} {t('tokens')}</p><p>{t('input')} {formatTokens(entry.inputTokens)} · {t('output')} {formatTokens(entry.outputTokens)} {t('tokens')}{entry.endedAt === undefined ? '' : ` · ${((entry.endedAt - entry.startedAt) / 1000).toFixed(1)}s`}</p>
+      <summary><span>{recordTime(entry.startedAt)} · {t(compactionSource(entry, data.historical))}</span><span className="cmv-event-status">{t(entry.status)}</span><span>{entry.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined ? `${formatTokens(entry.beforeTokens)} → ${formatTokens(entry.afterTokens)} · ${formatPercent(entry.afterTokens,entry.beforeTokens)}` : entry.modelCallStatus==='not_dispatched'?t('notDispatched'):t('unknownUsage')}</span></summary>
+      <div className="cmv-record-detail">{entry.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined && <p>{t(entry.beforeTokens >= entry.afterTokens ? 'reduced' : 'increased')} {formatTokens(Math.abs(entry.beforeTokens - entry.afterTokens))} · {formatPercent(Math.abs(entry.beforeTokens - entry.afterTokens),entry.beforeTokens)}</p>}<p>{t('segment')} · {t('compactions')} {formatTokens(entry.beforeTokens)} → {formatTokens(entry.afterTokens)}</p><p>{t('input')} {formatTokens(entry.inputTokens)} · {t('output')} {formatTokens(entry.outputTokens)}{entry.endedAt === undefined ? '' : ` · ${((entry.endedAt - entry.startedAt) / 1000).toFixed(1)}s`}</p>
         {entry.status === 'failed' && entry.applied && <p role="status">{t('committedFailure')}</p>}{entry.error && <p className="cmv-error">{entry.error}</p>}{entry.execution && <p>{entry.execution}</p>}
         {entry.kind === 'compact' && <CompactionUsageDetails entry={entry} data={data} t={t}/>}
         {entry.checkpoint && onInspect && <Button size="sm" variant="outline" onClick={() => entry.checkpoint && onInspect(entry.checkpoint)}>{t('viewCheckpoint')}</Button>}
@@ -451,7 +451,7 @@ function TeamMemberDetails({ member, api, t, renderContent }: { member: TeamUsag
         </div>
         </div>
         <div className="cmv-team-context"><strong>{t('teamContext')}</strong><span>{inspection.model ? `${inspection.model.provider} · ${inspection.model.model}` : t('teamNoModel')}</span>
-          {inspection.pressure && <span>{formatTokens(inspection.pressure.projected)} / {formatTokens(inspection.pressure.window)} Token</span>}</div>
+          {inspection.pressure && <span>{formatTokens(inspection.pressure.projected)} / {formatTokens(inspection.pressure.window)}</span>}</div>
         <dl className="cmv-team-breakdown">{parts.map(part => <div key={part.category}><dt>{t(part.category)}</dt><dd>{formatTokens(part.tokens)} <small>{part.count}</small></dd></div>)}</dl>
         <div className="cmv-team-source-list"><strong>{t('teamSummarySources')}</strong>
           {!checkpoint ? <p className="cmv-muted">{t('teamNoSummarySources')}</p> : renderContent ? renderContent(inspection, checkpoint) : <p className="cmv-muted">{t('teamNoSummarySources')}</p>}

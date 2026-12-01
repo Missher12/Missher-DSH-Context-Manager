@@ -18,7 +18,7 @@ const primitives = {
   Tooltip: ({ children }) => children,
 }
 const uiBuild = buildSync({
-  stdin: { contents: "export * from './inspector-view.tsx'", resolveDir: sourceRoot },
+  stdin: { contents: "export * from './inspector-view.tsx'; export {readStoredContent} from './summary-content.ts'", resolveDir: sourceRoot },
   outfile: '/virtual/context-overview-ui.cjs', bundle: true, platform: 'browser', format: 'cjs', jsx: 'automatic', target: 'es2022',
   external: ['react', 'react/*', 'react-dom', 'react-dom/*', '@deepseek-ai/dsh-client-ui-primitives'], loader: { '.css': 'text' },
   tsconfigRaw: { compilerOptions: { target: 'ES2022' } }, write: false,
@@ -95,12 +95,12 @@ test('summary preview reads only the newest applied checkpoint and drops a stale
     assert.ok(expand, 'the preview keeps an explicit full-summary entry')
     await act(async () => expand.click())
     assert.ok(document.querySelector('.cmv-checkpoint-reader'), 'the full summary opens in the full-width closable reader instead of stretching the half-width card')
-    assert.equal(reads.length, 2, 'opening the reader issues its own bounded read')
-    assert.equal(reads[1].query.id, 'cp:1', 'the reader reads the same stored checkpoint')
+    assert.equal(reads.length, 1, 'the reader reuses the validated summary from the preview')
+    assert.equal(document.querySelectorAll('.cmv-checkpoint-reader [data-field]').length, 7)
     await h.render('s2'); await h.settle()
     assert.equal(reads[0].signal.aborted, true, 'switching sessions aborts the old read')
-    assert.equal(reads.length, 3)
-    assert.equal(reads[2].query.sessionId, 's2', 'the new target reads its own summary instead of reusing the old one')
+    assert.equal(reads.length, 2)
+    assert.equal(reads[1].query.sessionId, 's2', 'the new target reads its own summary instead of reusing the old one')
     assert.equal(document.querySelector('.cmv-checkpoint-reader'), null, 'the previous session reader closes on a target change')
     assert.doesNotMatch(document.body.textContent, /完成上下文页验收/, 'the previous session preview never flashes on the new target')
     await act(async () => pending.at(-1).resolve({ sessionId: 's2', cutSeq: 5, id: 'cp:1', text: checkpointText, offset: 0, totalChars: checkpointText.length, nextOffset: null }))
@@ -299,5 +299,90 @@ test('trend points locate a historical cut from the keyboard', async () => {
     await act(async () => { point.dispatchEvent(new globalThis.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
     await h.settle()
     assert.ok(document.querySelector('.cmv-notice')?.textContent?.includes('历史截面'))
+  } finally { await h.close() }
+})
+
+
+function contentPage(body, query) {
+  const end = Math.min(body.length, query.offset + 16000)
+  return { ...query, text: body.slice(query.offset, end), totalChars: body.length, nextOffset: end < body.length ? end : null }
+}
+
+test('bounded summary reads reject wrong identities, changing lengths and non-advancing cursors', async () => {
+  const query = { sessionId: 's1', cutSeq: 5, id: 'cp:1', offset: 0 }
+  const read = (api, signal = new AbortController().signal) => client.readStoredContent(api, query, signal, true)
+  for (const n of [64000, 64001]) {
+    const calls = []
+    const raw = checkpointText.replace('状态卡', 'x'.repeat(n - checkpointText.length + 3))
+    assert.equal(raw.length, n)
+    const result = await read({ content: async q => { calls.push(q.offset); return contentPage(raw, q) } })
+    assert.equal(result.complete, n === 64000)
+    assert.equal(!!result.checkpoint, n === 64000)
+    assert.deepEqual(calls, n === 64000 ? [0, 16000, 32000, 48000] : [0], 'over-limit records stay readable by explicit raw paging')
+  }
+  const body = checkpointText.replace('状态卡', 'x'.repeat(17000))
+  for (const bad of [{ id: 'other' }, { sessionId: 's2' }, { cutSeq: 4 }, { offset: 0 }, { totalChars: body.length + 1 }, { nextOffset: 16000 }]) {
+    const result = await read({ content: async q => ({ ...contentPage(body, q), ...(q.offset === 0 ? {} : bad) }) })
+    assert.equal(result.checkpoint, null)
+    assert.ok(result.interrupted)
+    assert.equal(result.pages.length, 1)
+  }
+  await assert.rejects(read({ content: async q => ({ ...contentPage(body, q), id: 'other' }) }))
+})
+
+test('a failed continuation retries in place, and live pulses preserve the reader and its original cut', async () => {
+  const body = checkpointText.replace('状态卡', 'x'.repeat(17000))
+  let broken = true, cut = 5
+  const calls = []
+  const source = { ...checkpointRow, id: 'event:2', seq: 2, category: 'user', title: 'Original source' }
+  const api = {
+    idleStatus: async () => ({ status: 'off', dueAt: null, message: '' }),
+    inspect: async q => ({ ...base, ...q, cursor: cut, cutSeq: cut, compactions: [applied()] }),
+    content: async q => {
+      calls.push(q)
+      if (q.id === source.id) return contentPage('source from the selected cut', q)
+      if (broken && q.offset > 0) throw new Error('temporary failure')
+      return { ...contentPage(body, q), sources: { offset: 0, total: 1, nextOffset: null, rows: [source] } }
+    },
+  }
+  const h = harness(api)
+  const click = button => act(async () => button.click())
+  try {
+    await h.render('s1'); await h.settle()
+    assert.ok(document.querySelector('.cmv-summary [role="alert"]'))
+    assert.equal(document.querySelector('.cmv-summary-preview'), null)
+    assert.equal(document.querySelector('.cmv-summary .cmi-body').textContent, body.slice(0, 16000))
+    broken = false
+    await click(document.querySelector('.cmv-summary [role="alert"] button'))
+    assert.ok(document.querySelector('.cmv-summary-preview'))
+    await click([...document.querySelectorAll('button')].find(b => b.textContent === '展开全部 7 项'))
+    await click(document.querySelector('.cmv-checkpoint-reader .cmi-content-list button'))
+    const count = calls.length
+    cut++
+    await act(async () => h.tick()); await h.settle()
+    assert.equal(document.querySelector('.cmv-checkpoint-reader .cmi-body').textContent, 'source from the selected cut')
+    assert.equal(calls.length, count)
+    assert.ok(calls.every(q => q.cutSeq === 5))
+  } finally { await h.close() }
+})
+
+test('a delayed second page cannot replace the summary for a different session', async () => {
+  const body = checkpointText.replace('状态卡', 'x'.repeat(17000))
+  let delayed
+  const api = {
+    idleStatus: async () => ({ status: 'off', dueAt: null, message: '' }),
+    inspect: async q => ({ ...base, ...q, compactions: [applied()] }),
+    content: (q, signal) => q.sessionId === 's1' && q.offset > 0
+      ? new Promise(resolve => { delayed = { signal, finish: () => resolve(contentPage(body, q)) } })
+      : Promise.resolve(contentPage(q.sessionId === 's1' ? body : checkpointText.replace('完成上下文页验收', 'New session goal'), q)),
+  }
+  const h = harness(api)
+  try {
+    await h.render('s1'); await h.settle()
+    assert.ok(delayed)
+    await h.render('s2'); await h.settle()
+    assert.equal(delayed.signal.aborted, true)
+    await act(async () => delayed.finish())
+    assert.equal(document.querySelector('.cmv-summary-preview [data-field="goal"] p').textContent, 'New session goal')
   } finally { await h.close() }
 })
