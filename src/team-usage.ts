@@ -1,5 +1,6 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { attributeSession, type SummaryReference } from './efficiency.ts'
+import type { Tariff, HolidayYear } from './deepseek-period.ts'
 import { estimateSessionCost } from './session-cost.ts'
 
 export interface TeamRosterMember {
@@ -133,12 +134,12 @@ export function resolveVerifiedTeam(targetId: string, ancestorIds: readonly stri
 }
 
 /** Attribute only events appended by this session. Inherited routes and calls are deliberately omitted. */
-export function attributeOwnedSession(events: readonly SessionEvent[], inheritedEventCount: number, summary?: SummaryReference) {
+export function attributeOwnedSession(events: readonly SessionEvent[], inheritedEventCount: number, summary?: SummaryReference, tariffs?: readonly Tariff[], calendars?: readonly HolidayYear[]) {
   if (!Number.isSafeInteger(inheritedEventCount) || inheritedEventCount < 0 || inheritedEventCount > events.length) {
     throw new RangeError('Invalid inherited event boundary')
   }
   const owned = events.slice(inheritedEventCount)
-  const attribution = attributeSession(owned, { ...(summary === undefined ? {} : { summary }), fingerprint: false })
+  const attribution = attributeSession(owned, { ...(summary === undefined ? {} : { summary }), fingerprint: false, tariffs, calendars })
   return { attribution, cost: estimateSessionCost(attribution) }
 }
 

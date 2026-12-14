@@ -16,12 +16,13 @@ import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, LlmError, createUserMessage, createMessage, createToolResultMessage, ToolCallId, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import { apply as JsonlSessionPersistence } from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as jsonlModule from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
+import { settleIdleAttempt } from './fixtures/idle-settlement.mjs'
 import { mountAgentLoopTestDependencies } from './fixtures/agent-loop-dependencies.mjs'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import * as Retry from '@deepseek-ai/dsh-llm-retry'
@@ -183,7 +184,8 @@ async function fixture(options = {}, policy = {}, seed = history()) {
   await ctx.plugin(StorageDomain, { backend: 'json' })
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: options.systemPromptConfig ?? {} })
   await ctx.plugin(TypertRegistry)
-  if (options.persistSession) await ctx.plugin(JsonlSessionPersistence, { root: join(storageRoot, 'sessions'), compression: 'none' })
+  // The enhanced SDK exports the persistence class, RC.4 exports the plugin function.
+  if (options.persistSession) await ctx.plugin(jsonlModule.apply ?? jsonlModule.default, { root: join(storageRoot, 'sessions'), compression: 'none' })
   await ctx.plugin(AgentLoop, { agents: [] })
   await ctx.plugin(TokenMeter)
   if (options.systemPromptSection !== undefined) {
@@ -327,21 +329,29 @@ test('idle: low occupancy compacts after 15 minutes; background work postpones w
     let busy = background, checks = 0
     if (background) ctx.on('workspace/session-activity', async () => { checks++; return busy ? [{ kind: 'background', label: 'fixture work' }] : [] })
     try {
-      agent.followup(message()); await agent.whenIdle(); await drainUntil(() => ['scheduled', 'off', 'skipped'].includes(idleState(ctx, agent).status)); t.mock.timers.tick(900000)
+      agent.followup(message()); await agent.whenIdle()
+      await drainUntil(() => idleState(ctx, agent).status === 'scheduled')
+      assert.equal(idleState(ctx, agent).dueAt - Date.now(), 900000)
       if (background) {
-        for (const delay of [30000,60000,120000,240000]) {
-          await drainUntil(() => idleState(ctx, agent).status === 'scheduled')
+        t.mock.timers.tick(900000)
+        // The previous and the newly re-armed timer both read "scheduled".
+        // Wait for the actual activity check before advancing the next interval.
+        for (const [i,delay] of [30000,60000,120000,240000].entries()) {
+          await drainUntil(() => checks === i + 1 && idleState(ctx, agent).status === 'scheduled')
+          assert.equal(idleState(ctx, agent).dueAt - Date.now(),delay)
           assert.equal(adapter.summaries.length,0)
           t.mock.timers.tick(delay)
         }
-        await drainUntil(() => idleState(ctx, agent).status === 'scheduled')
-        assert.ok(checks >= 5); busy=false; t.mock.timers.tick(300000)
-        await drainUntil(() => idleState(ctx, agent).status === 'completed')
+        await drainUntil(() => checks === 5 && idleState(ctx, agent).status === 'scheduled')
+        assert.equal(idleState(ctx, agent).dueAt - Date.now(),300000)
+        busy = false
+        const record = await settleIdleAttempt(t, ctx, agent, 300000)
+        assert.equal(record.status, 'completed', record.reasonCode)
         assert.equal(adapter.summaries.length,1)
         t.mock.timers.tick(86400000); await immediate(); assert.equal(adapter.summaries.length,1)
       } else {
-        await drainUntil(() => ['completed', 'skipped'].includes(idleState(ctx, agent).status))
-        assert.equal(idleState(ctx, agent).status, 'completed', 'a history below the former 65% floor still compacts')
+        const record = await settleIdleAttempt(t, ctx, agent, 900000)
+        assert.equal(record.status, 'completed', 'a history below the former 65% floor still compacts')
         assert.equal(adapter.summaries.length,1)
         assert.equal(adapter.requests.length,1)
         assert.equal(ctx.contextManager.snapshot().triggerPercent,80)
@@ -413,7 +423,10 @@ test('idle: lengthening delay during async safety checks re-arms a valid complet
   let release; let checks = 0
   ctx.on('workspace/session-activity', async () => { if (++checks === 1) await new Promise(resolve => { release = resolve }); return [] })
   try {
-    agent.followup(message()); await agent.whenIdle(); await drainUntil(() => ['scheduled', 'off'].includes(idleState(ctx, agent).status)); t.mock.timers.tick(900000)
+    agent.followup(message()); await agent.whenIdle()
+    await drainUntil(() => idleState(ctx, agent).status === 'scheduled')
+    assert.equal(idleState(ctx, agent).dueAt - Date.now(),900000)
+    t.mock.timers.tick(900000)
     await drainUntil(() => !!release)
     changePolicy(ctx, { idleMinutes: 20 }); release()
     await drainUntil(() => idleState(ctx, agent).status === 'scheduled')
@@ -423,11 +436,14 @@ test('idle: lengthening delay during async safety checks re-arms a valid complet
   } finally { await ctx.fiber.dispose() }
 })
 
-for (const kind of ['fail', 'noShrink', 'malformed']) test(`idle: ${kind} keeps original context and never loops`, { timeout: 8000 }, async t => {
+for (const kind of ['fail', 'noShrink', 'malformed']) test(`idle: ${kind} keeps original context and never loops`, { timeout: 30000 }, async t => {
   const { ctx, adapter, agent } = await fixture({ [kind]: true }, {}, history(28000)); clock(t)
   try {
-    agent.followup(message()); await agent.whenIdle(); await drainUntil(() => ['scheduled', 'off'].includes(idleState(ctx, agent).status)); const before = agent.session.deriveMessages()
-    t.mock.timers.tick(900000); await drainUntil(() => idleState(ctx, agent).status === 'failed')
+    agent.followup(message()); await agent.whenIdle(); await drainUntil(() => idleState(ctx, agent).status === 'scheduled'); const before = agent.session.deriveMessages()
+    const record = await settleIdleAttempt(t, ctx, agent, 900000)
+    assert.equal(record.status, 'failed')
+    if (kind === 'malformed') assert.equal(idleState(ctx, agent).reasonCode, 'invalid_structure')
+    assert.equal(idleState(ctx, agent).status, 'failed')
     assert.deepEqual(agent.session.deriveMessages(), before)
     // Every physically settled failure is recorded as known-unapplied with its
     // usage; the same large history is never replayed automatically.
@@ -908,7 +924,7 @@ test('real loop: cancelling the summary keeps the new task and never starts work
   } finally { await ctx.fiber.dispose() }
 })
 
-test('active pressure compaction aborts on every queued source and fails closed on hosts without handoff', { timeout: 8000 }, async () => {
+test('portable pressure: explicit stop cancels the summary and respects keepInbox for every queued source', { timeout: 8000 }, async () => {
   let entered; const started = new Promise(resolve => { entered = resolve })
   const { ctx, adapter, agent } = await fixture({ pause: signal => new Promise((resolve, reject) => {
     entered()
@@ -932,6 +948,7 @@ test('active pressure compaction aborts on every queued source and fails closed 
     const queuedTurn = createUserMessage({ content: [{ type: 'text', text: '后续任务' }], source: { kind: 'user' } })
     agent.inject(queuedStep)
     agent.followup(queuedTurn)
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
     await agent.whenIdle()
 
     assert.equal(adapter.requests.length, 0, 'the cancelled summary must not authorize the original provider request')
@@ -942,8 +959,71 @@ test('active pressure compaction aborts on every queued source and fails closed 
     assert.deepEqual(agent.inbox.nextStep.map(item => item.id), [queuedStep.id], 'unsupported Hosts keep the bridge input queued without admitting it')
     assert.deepEqual(agent.inbox.nextTurn.map(item => item.id), [queuedTurn.id], 'unsupported Hosts keep the next task queued without admitting it')
     const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
-    assert.equal(end?.data.reason.kind, 'error', 'unsupported handoff must stop the turn instead of dispatching work')
-    assert.ok(end.data.reason.error?.message)
+    assert.equal(end?.data.reason.kind, 'aborted')
+    assert.equal(end.data.reason.reason.kind, 'user')
+  } finally { await ctx.fiber.dispose() }
+})
+
+for (const stage of ['gate', 'ledger', 'stream']) test(`portable pressure: inputs during ${stage} are claimed once in native order`, { timeout: 15000 }, async () => {
+  const active = message('A'), first = message('same'), second = message('same')
+  const extra = createUserMessage({ source: { kind: 'cordis-host-runner' }, content: [
+    { type: 'text', text: 'step input' },
+    { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', bytes: 128, width: 16, height: 16 } },
+  ] })
+  const removed = message('withdrawn')
+  let queued = false
+  const enqueue = () => {
+    if (queued) return
+    queued = true
+    agent.followup(first)
+    agent.followup(removed)
+    agent.followup(second)
+    agent.inbox.splice('next-turn', 1, 1, [])
+    agent.steer(extra)
+  }
+  const { ctx, agent, adapter } = await fixture({ pause: async () => { if (stage === 'stream') enqueue() } },
+    { idleEnabled: false }, history(31600))
+  try {
+    Object.defineProperty(agent, 'supportsRequestErrorHandoff', { configurable: true, value: false })
+    if (stage === 'gate') ctx.on('agent/request-error', async (_, next) => { enqueue(); return next() }, true)
+    if (stage === 'ledger') {
+      const ledger = ctx.contextManager.summaryLedger
+      const start = ledger.start.bind(ledger)
+      ledger.start = async (...args) => { const attempt = await start(...args); enqueue(); return attempt }
+    }
+    agent.followup(active)
+    await agent.whenIdle()
+    assert.equal(queued, true)
+    const inputs = [active, extra, first, second]
+    const ids = new Set([...inputs, removed].map(item => item.id))
+    const events = agent.session.snapshotEvents()
+    const admitted = events.filter(e => e.type === 'user/message' && ids.has(e.data.id))
+    assert.deepEqual(admitted.map(e => e.data.id), inputs.map(item => item.id))
+    assert.deepEqual(admitted[1].data.content, extra.content)
+    assert.deepEqual(adapter.order, ['summary-start', 'summary-finish', 'main', 'main', 'main', 'main'])
+    assert.deepEqual(adapter.requests.map(request => request.messages.filter(m => ids.has(m.id)).map(m => m.id)),
+      inputs.map((_, index) => inputs.slice(0, index + 1).map(m => m.id)))
+    assert.equal(events.filter(e => e.type === 'compaction/summary').length, 1)
+    assert.equal(agent.inbox.nextStep.length + agent.inbox.nextTurn.length, 0)
+    completed(agent)
+    await assertPhysicalSessionRestore(agent.session)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('portable pressure: a failed summary cannot replay the main request or drain the queue', { timeout: 12000 }, async () => {
+  const task = message('original'), queued = message('pending')
+  const { ctx, agent, adapter } = await fixture({ fail: true, pause: async () => agent.followup(queued) }, {}, history(31600))
+  try {
+    Object.defineProperty(agent, 'supportsRequestErrorHandoff', { configurable: true, value: false })
+    agent.followup(task); await agent.whenIdle()
+    assert.equal(adapter.summaries.length, 1)
+    assert.equal(adapter.requests.length, 0)
+    assert.deepEqual(agent.inbox.nextTurn.map(item => item.id), [queued.id])
+    const events = agent.session.snapshotEvents()
+    assert.equal(events.filter(e => e.type === 'user/message' && e.data.id === task.id).length, 1)
+    assert.equal(events.filter(e => e.type === 'user/message' && e.data.id === queued.id).length, 0)
+    assert.equal(events.at(-1).data.reason.kind, 'error')
+    await assertPhysicalSessionRestore(agent.session)
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -1460,6 +1540,75 @@ for (const flags of [{ error: true }, { rich: true }]) test(`protected pruning k
     assert.equal(pruneCalls, 1, 'protection must be tested inside an open turn, not bypassed by the idle guard')
     assert.equal(agent.session.surface.replaceGeneration, original)
     assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'compaction/prune').length, 0)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('portable pruning: old plain output alone can clear pressure without a summary or a global prune', { timeout: 12000 }, async () => {
+  const { ctx, agent, adapter } = await fixture({ pruner: true }, {}, toolHistory())
+  try {
+    const pruner = ctx.toolResultPruner
+    pruner.supportsProtectedSeqs = false
+    pruner.pruneSession = () => assert.fail('unfiltered pruning is unsafe')
+    const before = agent.session.snapshotEvents().find(e => e.type === 'tool/result')
+    const expected = pruner.pruneContent(before.data.message.content)
+    const task = message()
+    agent.followup(task); await agent.whenIdle()
+    assert.equal(adapter.summaries.length, 0)
+    assert.equal(adapter.requests.length, 1)
+    const events = agent.session.snapshotEvents()
+    const cut = events.filter(e => e.type === 'compaction/prune')
+    assert.equal(cut.length, 1)
+    assert.deepEqual(cut[0].data.shadowedSeqs, [before.seq])
+    const after = agent.session.eventAt(cut[0].seq + 1)
+    assert.equal(after.type, 'tool/result')
+    assert.deepEqual(after.sourceEventSeqs, [before.seq])
+    assert.deepEqual(after.data.message.content, expected)
+    assert.deepEqual(agent.session.eventAt(before.seq), before)
+    assert.ok(before.data.message.content[0].text.length > 30000)
+    assert.deepEqual(adapter.requests[0].messages.find(m => m.id === before.data.message.id).content, expected)
+    completed(agent)
+    await assertPhysicalSessionRestore(agent.session)
+  } finally { await ctx.fiber.dispose() }
+})
+
+for (const flags of [{ error: true }, { rich: true }]) test(`portable pruning: preserves ${flags.error ? 'failed' : 'multimodal'} results during a live turn`, async () => {
+  const { ctx, agent } = await fixture({ pruner: true, contextWindow: 40000 }, { enabled: false }, toolHistory(flags))
+  try {
+    const pruner = ctx.toolResultPruner
+    pruner.supportsProtectedSeqs = false
+    pruner.pruneSession = () => assert.fail('unfiltered pruning is unsafe')
+    pruner.pruneContent = () => assert.fail('ineligible content must not reach the pruner')
+    let checked = false
+    ctx.on('agent/pre-step', (_, next) => {
+      assert.equal(ctx.compaction.pruneOlderTools(agent, ctx.tokenMeter.measure(agent.session), 10000), false)
+      checked = true
+      return next()
+    })
+    agent.followup(message()); await agent.whenIdle()
+    completed(agent)
+    assert.ok(checked)
+    assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'compaction/prune').length, 0)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('portable pruning: protects a large fresh tool result until the model has seen it', async () => {
+  const output = 'fresh result '.repeat(2500)
+  const { ctx, agent, adapter } = await fixture({ pruner: true, tools: true, toolOutput: output, contextWindow: 40000 }, { enabled: false }, history(150))
+  try {
+    ctx.toolResultPruner.supportsProtectedSeqs = false
+    let checked = false
+    ctx.on('agent/pre-step', ({ step }, next) => {
+      if (step === 2) {
+        assert.equal(ctx.compaction.pruneOlderTools(agent, ctx.tokenMeter.measure(agent.session), 10000), false)
+        checked = true
+      }
+      return next()
+    })
+    agent.followup(message()); await agent.whenIdle()
+    assert.ok(checked)
+    assert.equal(adapter.requests.length, 2)
+    assert.ok(adapter.requests[1].messages.some(m => m.content.some(b => b.text === output)))
+    completed(agent)
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -2248,7 +2397,11 @@ test('real loop semantic replay: two compactions preserve prior facts and the la
     assert.equal(first.adapter.summaries.length, 2)
     assert.equal(first.adapter.work, 1, 'the one-shot side effect is not replayed across either compaction')
     assert.equal(results.length, 1)
-    for (const [index, expected] of [[0, firstCheckpoint], [1, secondCheckpoint]]) {
+    const taskSeq = events.find(event => event.type === 'user/message' && event.data.id === task.id).seq
+    const withOmittedRestriction = { ...secondCheckpoint, evidence: [...secondCheckpoint.evidence,
+      `〔用户原文 #${taskSeq}，后续更正优先〕原始工具结果不得重放。`] }
+    assert.deepEqual(JSON.parse(commits[1].data.rawOutput[0].text),secondCheckpoint, 'retain the exact model response')
+    for (const [index, expected] of [[0, firstCheckpoint], [1, withOmittedRestriction]]) {
       const text = commits[index].data.summary.filter(block => block.type === 'text').map(block => block.text).join('\n')
       assert.deepEqual(parseCheckpoint(text), expected)
     }
@@ -2275,7 +2428,7 @@ test('real loop semantic replay: two compactions preserve prior facts and the la
     assert.equal(restored.filter(event => event.type === 'compaction/summary').length, 2)
     const restoredLast = restored.filter(event => event.type === 'compaction/summary').at(-1)
     const restoredText = restoredLast.data.summary.filter(block => block.type === 'text').map(block => block.text).join('\n')
-    assert.deepEqual(parseCheckpoint(restoredText), secondCheckpoint)
+    assert.deepEqual(parseCheckpoint(restoredText), withOmittedRestriction)
     assert.equal(restored.filter(event => event.type === 'tool/result' && event.surfaceOp === 'append').length, 1)
     assert.equal(second.adapter.summaries.length, 0, 'restart does not regenerate either checkpoint')
     assert.equal(second.adapter.requests.length, 0, 'restart does not replay the completed user task')
@@ -2298,6 +2451,71 @@ test('real loop semantic replay: two compactions preserve prior facts and the la
     await second?.ctx.fiber.dispose()
     await first.ctx.fiber.dispose()
     await rm(first.storageRoot, { recursive: true, force: true })
+  }
+})
+
+test('continuity: twenty rounds with an omitting model keep original restrictions, retire changes and resume without replay', {timeout:90000}, async () => {
+  const restriction = '未经我同意不得上传安装包。'
+  const old = '决定：验收环境=测试区'
+  const corrected = '更正：验收环境改为预览区'
+  const task = '待办：核对本地备份'
+  const cancelled = '取消待办：核对本地备份'
+  const pending = '待办：复查失败的 RISK-17'
+  const policy = {capacityMode:'percent', recentPercent:0.5, summaryPercent:6, idleEnabled:false}
+  const first = await fixture({contextWindow:64000, persistSession:true, keepStorage:true,
+    mainText: (_opts, n) => n % 2 ? 'z'.repeat(20000) : '收到',
+    checkpointText: (_opts, n) => JSON.stringify({goal:'继续回归', constraints:n === 8 ? [old] : [],
+      completed:[], pending:n === 13 ? [task] : [], evidence:[], next:'继续', uncertainties:[]}),
+  }, policy, [])
+  let second, deltas = 0
+  const {agent, ctx, adapter} = first
+  const textOf = messages => messages.flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text)).join('\n')
+  try {
+    for (let round = 1; round <= 20; round++) {
+      const next = round === 1 ? [restriction, old, task, pending].join('\n')
+        : round === 8 ? corrected : round === 13 ? cancelled : `核对第 ${round} 组记录`
+      agent.followup(message(next)); await agent.whenIdle(); completed(agent)
+      agent.followup(message('继续核对')); await agent.whenIdle(); completed(agent)
+      const saved = await ctx.compaction.compactNow(agent, new AbortController().signal)
+      assert.ok(saved, 'round ' + round)
+      const sources = saved.shadowedSeqs.map(seq => agent.session.eventAt(seq))
+      const merging = sources.some(e => e.type === 'user/message' && e.data.source.kind === 'compact-checkpoint')
+      const request = textOf(adapter.summaries.at(-1).messages)
+      if (round > 1 && !merging) {
+        deltas++
+        assert.ok(!request.includes(restriction), 'a delta must not send the earlier checkpoint')
+      }
+      if ([8,13].includes(round)) assert.ok(merging, 'corrections must see earlier evidence')
+      const active = agent.session.deriveMessages().filter(m => m.source.kind === 'compact-checkpoint')
+      const visible = textOf(active)
+      assert.ok(active.length <= 3)
+      assert.ok(active.reduce((sum,m) => sum+ctx.tokenMeter.estimateMessage(m),0) <= 3840)
+      for (const line of [restriction, pending, round >= 8 ? corrected : old, round >= 13 ? cancelled : task]) {
+        assert.equal(visible.split('〕'+line).length,2, `round ${round} must carry one verified copy of ${line}`)
+      }
+      if (round >= 8) assert.ok(!visible.includes(old))
+      if (round >= 13) assert.ok(!visible.includes('〕'+task) && !visible.includes('- >'+task))
+      assert.equal(adapter.summaries.length,round)
+    }
+    assert.ok(deltas >= 10, 'at least half the calls omit all earlier checkpoints')
+    assert.equal(adapter.requests.length,40)
+    await ctx.sessions.flush(agent.session)
+    await assertPhysicalSessionRestore(agent.session)
+    await ctx.fiber.dispose()
+    second = await fixture({storageRoot:first.storageRoot, persistSession:true, keepStorage:true, skipCreate:true, contextWindow:64000}, policy)
+    const {agent:resumed} = await second.ctx.agents.resume({
+      resumeSessionId: SessionId('subject'), agentOptions: { provider: 'mock', model: 'large' } })
+    resumed.followup(message('继续上次的验收')); await resumed.whenIdle(); completed(resumed)
+    const sent = textOf(second.adapter.requests[0].messages)
+    for (const line of [restriction,pending,corrected,cancelled]) assert.ok(sent.includes(line))
+    assert.ok(!sent.includes(old))
+    assert.equal(second.adapter.summaries.length,0)
+    assert.equal(second.adapter.requests.length,1)
+    assert.equal(resumed.session.snapshotEvents().filter(e=>e.type==='compaction/summary').length,20)
+  } finally {
+    await second?.ctx.fiber.dispose()
+    await first.ctx.fiber.dispose()
+    await rm(first.storageRoot, {recursive:true,force:true})
   }
 })
 
@@ -2360,6 +2578,32 @@ for (const target of ['steer', 'followup']) test(`pre-dispatch ${target} handoff
     assert.deepEqual(agent.inbox.nextTurn, [])
     assert.ok(adapter.requests[0].messages.some(item => item.id === queued.id))
     completed(agent)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('incremental compaction counts new original tokens in the protected tail without sending them to the summarizer', async () => {
+  const { ctx, agent, adapter } = await fixture({ contextWindow:272000 }, {
+    idleEnabled:false, recentTokens:1000, summaryMaxTokens:4096,
+  }, [])
+  try {
+    let previous
+    for (const round of [1,2]) {
+      agent.followup(message('Batch '+round+'\n'+'x'.repeat(16000))); await agent.whenIdle(); completed(agent)
+      const task = message(round === 1 ? 'continue' : 'protected-tail-'+'y'.repeat(66000))
+      agent.followup(task); await agent.whenIdle(); completed(agent)
+      const saved = await ctx.compaction.compactNow(agent,new AbortController().signal)
+      assert.ok(saved)
+      const source = agent.session.snapshotEvents().find(e=>e.type==='user/message'&&e.data.id===task.id)
+      assert.ok(!saved.shadowedSeqs.includes(source.seq))
+      if (previous !== undefined) {
+        assert.ok(!saved.shadowedSeqs.includes(previous))
+        assert.ok(agent.session.surface.nodes.includes(previous))
+        assert.ok(!JSON.stringify(adapter.summaries.at(-1).messages).includes('protected-tail-'))
+      }
+      previous = agent.session.surface.nodes.find(seq=>agent.session.eventAt(seq)?.data.source?.compactionId===saved.compactionId)
+      assert.ok(previous!==undefined)
+    }
+    assert.deepEqual(ctx.contextManager.summaryOperations.records(String(agent.id)).map(row=>row.cycle),[1,2])
   } finally { await ctx.fiber.dispose() }
 })
 

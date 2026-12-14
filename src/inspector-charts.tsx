@@ -1,5 +1,6 @@
+import { Drill } from './pages.tsx'
 /** Native-theme charts for one immutable session cut. */
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Button, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { defaultQuery, type ContentRow, type EfficiencyReadout, type FieldTotalReadout, type Inspection, type InspectorApi, type ReductionReadout, type SessionUsageReadout, type TeamUsageMemberReadout, type TeamUsageReadout } from './inspector-types.ts'
 import type { CompactCapacity } from './idle-types.ts'
@@ -21,10 +22,24 @@ const dateTime = (value: number) => {
   return Number.isFinite(date.getTime()) ? date.toISOString() : undefined
 }
 
+// SVG lengths use the same measured proportions as the numeric legend.
+function Ring({ slices }: { slices: { color: string; share: number }[] }) {
+  let offset = 0
+  return <svg className="cm-ring" aria-hidden="true" viewBox="0 0 100 100" fill="none" strokeWidth="10">
+    <circle cx="50" cy="50" r="45" stroke="var(--cm-track)"/>
+    {slices.map(({ color, share }) => {
+      const start = offset
+      offset += share
+      return <circle key={color} cx="50" cy="50" r="45" pathLength="100" stroke={color}
+        strokeDasharray={share+' '+(100-share)} strokeDashoffset={-start} transform="rotate(-90 50 50)"/>
+    })}
+  </svg>
+}
+
 /** A percentage donut retains unknown input as an empty track. */
 export function CacheDonut({ value, t }: { value: number | null; t: InspectorText }) {
   const shown = value === null ? '—' : `${Math.round(value)}%`
-  return <div className="cmv-donut" role="img" aria-label={`${t('cache')} ${shown}`} style={{ background: value === null ? undefined : `conic-gradient(var(--cmv-green) ${Math.min(100, Math.max(0, value))}%, var(--dsw-alias-interactive-bg-hover) 0)` }}><span><strong>{shown}</strong><small>{t('cache')}</small></span></div>
+  return <div className="cmv-donut" role="img" aria-label={`${t('cache')} ${shown}`}><Ring slices={value === null ? [] : [{color:'var(--cmv-green)',share:Math.min(100, Math.max(0, value))}]}/><span><strong>{shown}</strong><small>{t('cache')}</small></span></div>
 }
 
 /** One full-window bar includes available capacity and preserves category estimates. */
@@ -41,13 +56,6 @@ export function ContextComposition({ data, policy, stale = false, t, onGroup }: 
   const reserve = slices.find(slice => slice.id === 'reserve') ?? null
   const content = slices.filter(slice => isGroup(slice.id) || slice.id === 'other').filter(slice => slice.value > 0).map(slice => ({ id: slice.id as ContextGroup | 'other', value: slice.value }))
   const usedTotal = content.reduce((sum, item) => sum + item.value, 0)
-  const donutStops: string[] = []
-  let cursor = 0
-  for (const item of content) {
-    const next = cursor + (usedTotal === 0 ? 0 : item.value / usedTotal * 100)
-    donutStops.push(`var(--cmv-composition-${item.id}) ${cursor.toFixed(2)}% ${next.toFixed(2)}%`)
-    cursor = next
-  }
   const reading = [
     { id: 'used' as const, label: t('used'), value: chart.used, known: true, share: formatPercent(chart.used, window), title: `${t('used')} ≈ ${exactTokens(chart.used)} ${t('tokens')} · ${formatPercent(chart.used, window)}` },
     { id: 'free' as const, label: t('free'), value: free?.value ?? null, known: free !== null, share: free === null ? t('valueUnknown') : formatPercent(free.value, window), title: free === null ? t('freeUnknown') : sliceLabel(free) },
@@ -74,7 +82,7 @@ export function ContextComposition({ data, policy, stale = false, t, onGroup }: 
       </div>
     </div>
     <div className="cmv-composition-body">
-      <Tooltip label={t('compositionDonutHint')}><div className="cmv-donut cmv-composition-donut" role="img" aria-label={`${t('contentBasis')} ${exactTokens(usedTotal)} ${t('tokens')}`} style={{ background: usedTotal > 0 ? `conic-gradient(${donutStops.join(',')})` : undefined }}><span><strong>{formatTokens(usedTotal)}</strong><small>{t('contentBasis')}</small></span></div></Tooltip>
+      <Tooltip label={t('compositionDonutHint')}><div className="cmv-donut cmv-composition-donut" role="img" aria-label={`${t('contentBasis')} ${exactTokens(usedTotal)} ${t('tokens')}`}><Ring slices={content.map(item => ({color:`var(--cmv-composition-${item.id})`,share:item.value / usedTotal * 100}))}/><span><strong>{formatTokens(usedTotal)}</strong><small>{t('contentBasis')}</small></span></div></Tooltip>
       <ul className="cmv-category-bars">{content.map(item => <li key={item.id} data-cat={item.id}>
         <button type="button" className="cmv-cat-filter" disabled={item.id === 'other'} title={item.id === 'other' ? undefined : t('filterGroupHint')} onClick={() => { if (item.id !== 'other') onGroup(item.id) }}>
           <i data-color={item.id}/><span>{t(item.id as InspectorLocaleKey)}</span>
@@ -263,28 +271,28 @@ function CompactionUsageDetails({ entry, data, t }: { entry: CompactionEntry; da
   const followingTotal = following ? summarize(following.rows) : null
   const compactionSourceRows = compression?.rows ?? []
   return <div className="cmv-compaction-usage-details">
-    <details className="cmv-request-details"><summary>{t('compactionCalls')}</summary><div>
+    <Drill className="cmv-request-details" title={t('compactionCalls')}><div>
       {calls?.length ? <>
         {calls.map((call, index) => <p key={index}>{t(callPurposeKey(call.purpose))} · {t(callStatusKey(call.status))} · {t('input')} {call.input === null ? '—' : formatTokens(call.input)} · {t('read')} {call.cacheRead === null ? '—' : formatTokens(call.cacheRead)} · {t('write')} {call.cacheWrite === null ? '—' : formatTokens(call.cacheWrite)} · {t('output')} {call.output === null ? '—' : formatTokens(call.output)}</p>)}
         <p className="cmv-muted">{t('teamSummaryCacheNote')}</p>
       </> : <p className="cmv-muted">{t('unknownUsage')}</p>}
       {callCoverage !== undefined && callCoverage !== 'complete' && <p className="cmv-muted">{t('compactionUsageCoverage')}</p>}
-    </div></details>
-    <details className="cmv-request-details"><summary>{t('compactionRange')}{compression ? ` · ${compression.startSeq}–${compression.endSeq}` : ''}</summary><div>
+    </div></Drill>
+    <Drill className="cmv-request-details" title={<>{t('compactionRange')}{compression ? ` · ${compression.startSeq}–${compression.endSeq}` : ''}</>}><div>
       {!compression ? <p className="cmv-muted">{t('requestRangeNoCheckpoint')}</p> : <>
         <p>{t('requestRangeTotal')} {compressionTotal!.missing > 0 || compression.truncated ? '≥ ' : ''}{formatTokens(compressionTotal!.total)} Token · {t('requestRangeReferenceCost')} {compressionTotal!.costTotal === null ? `— · ${t('costUnknown')}` : `${compressionTotal!.costPartial || compression.truncated ? '≥ ' : ''}${money(compressionTotal!.costTotal)}`}</p>
         {compression.truncated && <p className="cmv-muted">{t('requestRangeTruncated')}</p>}
         {compactionSourceRows.length ? compactionSourceRows.map(row => <RecordedRequest key={row.seq} row={row} t={t} includeMaintenance/>) : <p className="cmv-muted">{t('requestRangeNoRecords')}</p>}
       </>}
-    </div></details>
-    {entry.applied && <details className="cmv-request-details"><summary>{t('postCheckpointRequests')}</summary><div>
+    </div></Drill>
+    {entry.applied && <Drill className="cmv-request-details" title={t('postCheckpointRequests')}><div>
       {!following ? <p className="cmv-muted">{t('requestRangeNoCheckpoint')}</p> : !following.boundaryKnown
         ? <p className="cmv-muted">{t('requestRangeBoundaryUnknown')}</p> : <>
         <p>{t('compactionRange')} · {following.startSeq}–{Math.max(following.startSeq, following.endSeq - 1)} · {t('requestRangeTotal')} {followingTotal!.missing > 0 || following.truncated ? '≥ ' : ''}{formatTokens(followingTotal!.total)} Token · {t('requestRangeReferenceCost')} {followingTotal!.costTotal === null ? `— · ${t('costUnknown')}` : `${followingTotal!.costPartial || following.truncated ? '≥ ' : ''}${money(followingTotal!.costTotal)}`}</p>
         {following.truncated && <p className="cmv-muted">{t('requestRangeTruncated')}</p>}
         {following.rows.length ? following.rows.map(row => <RecordedRequest key={row.seq} row={row} t={t}/>) : <p className="cmv-muted">{t('requestRangeNoRecords')}</p>}
       </>}
-    </div></details>}
+    </div></Drill>}
   </div>
 }
 /** A failed attempt or tool cleanup must not hide the last applied summary. */
@@ -319,16 +327,24 @@ export function CompactionChart({ data, t, onRecord, onInspect }: { data: Inspec
 
 export function CompactionRecords({ data, t, openLatest, onInspect }: { data: Inspection; t: InspectorText; openLatest: number; onInspect?: (row: ContentRow) => void }) {
   const [expanded, setExpanded] = useState(false)
+  const [latest, setLatest] = useState(false)
+  useEffect(() => { if (openLatest) setLatest(true) }, [openLatest])
   const entries = [...data.compactions].reverse()
-  return <article className="cmv-card cmv-records"><div className="cmv-heading"><h3>{t('recordList')}</h3>{entries.length > 2 && <Button size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{t(expanded ? 'collapse' : 'allRecords')}</Button>}</div>
-    <p className="cmv-muted cmv-timeline-hint">{t('timelineHint')}</p>
-    {!entries.length ? <p className="cmv-muted">{t('noCompaction')}</p> : <ol className="cmv-events">{(expanded ? entries : entries.slice(0, 2)).map((entry, index) => <li key={entry.id} data-status={entry.status} data-applied={entry.applied}><details key={`${entry.id}:${index === 0 ? openLatest : 0}`} open={index === 0 && openLatest > 0 ? true : undefined}>
-      <summary><span>{recordTime(entry.startedAt)} · {t(compactionSource(entry, data.historical))}</span><span className="cmv-event-status">{t(entry.status)}</span><span>{entry.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined ? `${formatTokens(entry.beforeTokens)} → ${formatTokens(entry.afterTokens)} · ${formatPercent(entry.afterTokens,entry.beforeTokens)}` : entry.modelCallStatus==='not_dispatched'?t('notDispatched'):t('unknownUsage')}</span></summary>
+  const list = (
+    !entries.length ? <p className="cmv-muted">{t('noCompaction')}</p> : <ol className="cmv-events">{(expanded ? entries : entries.slice(0, 2)).map((entry, index) => <li key={entry.id} data-status={entry.status} data-applied={entry.applied}><Drill className="cmv-event-page" buttonClass="cm-event" open={index === 0 ? latest : undefined} onChange={index === 0 ? setLatest : undefined} title={<><span>{recordTime(entry.startedAt)} · {t(compactionSource(entry, data.historical))}</span><span className="cmv-event-status">{t(entry.status)}</span><span>{entry.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined ? `${formatTokens(entry.beforeTokens)} → ${formatTokens(entry.afterTokens)} · ${formatPercent(entry.afterTokens,entry.beforeTokens)}` : entry.modelCallStatus==='not_dispatched'?t('notDispatched'):t('unknownUsage')}</span></>}>
       <div className="cmv-record-detail">{entry.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined && <p>{t(entry.beforeTokens >= entry.afterTokens ? 'reduced' : 'increased')} {formatTokens(Math.abs(entry.beforeTokens - entry.afterTokens))} · {formatPercent(Math.abs(entry.beforeTokens - entry.afterTokens),entry.beforeTokens)}</p>}<p>{t('segment')} · {t('compactions')} {formatTokens(entry.beforeTokens)} → {formatTokens(entry.afterTokens)}</p><p>{t('input')} {formatTokens(entry.inputTokens)} · {t('output')} {formatTokens(entry.outputTokens)}{entry.endedAt === undefined ? '' : ` · ${((entry.endedAt - entry.startedAt) / 1000).toFixed(1)}s`}</p>
         {entry.status === 'failed' && entry.applied && <p role="status">{t('committedFailure')}</p>}{entry.error && <p className="cmv-error">{entry.error}</p>}{entry.execution && <p>{entry.execution}</p>}
         {entry.kind === 'compact' && <CompactionUsageDetails entry={entry} data={data} t={t}/>}
         {entry.checkpoint && onInspect && <Button size="sm" variant="outline" onClick={() => entry.checkpoint && onInspect(entry.checkpoint)}>{t('viewCheckpoint')}</Button>}
-      </div></details></li>)}</ol>}
+      </div></Drill></li>)}</ol>
+  )
+  return <article className="cmv-card cmv-records">
+    <div className="cmv-heading"><h3>{t('recordList')}</h3></div>
+    <p className="cmv-muted cmv-timeline-hint">{t('timelineHint')}</p>
+    {!expanded && list}
+    {entries.length > 2 && <Drill title={t('allRecords')} open={expanded} onChange={setExpanded}>
+      {expanded && list}
+    </Drill>}
   </article>
 }
 
@@ -377,7 +393,7 @@ function EfficiencyLine({ efficiency, t }: { efficiency: EfficiencyReadout; t: I
       <span> · {t('effMaintenance')} {maintenanceDisplay}</span>
       <span> · {t('effUnknownRuns')} {exactTokens(mirrored.withoutUsage)}{mirrored.retries > 0 ? ` · ${t('effRetryCount')} ${exactTokens(mirrored.retries)}` : ''}{host === null ? ` · ${t('effEventSource')}` : ''}{efficiency.cacheHitRatio === null ? ` · ${t('effCacheUnknown')}` : ''}</span>
     </p>
-    <details className="cmv-request-details"><summary>{t('details')} · {t('effLine')}</summary>
+    <Drill className="cmv-request-details" title={<>{t('details')} · {t('effLine')}</>}>
       <div>
         <p className="cmv-muted" data-attribution-source={efficiency.accounting}>{source} · {difference}{bounded ? ` · ${t('effBoundHint')}` : ''}{host === null ? ` ${t('effEventHint')}` : ''}</p>
         <dl className="cmv-usage-legend">{components.map((field, index) => <div key={index}><dt>{t((['uncached', 'read', 'write', 'output'] as const)[index]!)}</dt><dd>{usageAmount(field)}<small>{field.reported} {t('record')}{field.missing > 0 ? ` · ${field.missing} ${t('effUnknownValue')}` : ''}</small></dd></div>)}</dl>
@@ -390,7 +406,7 @@ function EfficiencyLine({ efficiency, t }: { efficiency: EfficiencyReadout; t: I
           ? <p className="cmv-muted">{t('effPrefixNone')}</p>
           : <div className="cmv-muted"><p>{t('effPrefixChanges')}</p>{efficiency.changes.map(change => <p key={change.seq} data-prefix-change={change.changed.join(',')}>{t('record')} {change.seq} · {change.changed.join(' / ')} · {change.note}</p>)}</div>}
       </div>
-    </details>
+    </Drill>
   </>
 }
 
@@ -407,7 +423,7 @@ function ReductionLine({ reduction, t }: { reduction: ReductionReadout; t: Inspe
       {!reduction.pipelineReported && <span> · {t('reductionPipelineUnknown')}</span>}
       {reduction.archiveError !== undefined && <span className="cmv-error"> · {t('reductionArchiveError')}：{reduction.archiveError}</span>}
     </p>
-    <details className="cmv-request-details"><summary>{t('details')} · {t('reductionTitle')}</summary>
+    <Drill className="cmv-request-details" title={<>{t('details')} · {t('reductionTitle')}</>}>
       <div>
         <p className="cmv-muted">{t('reductionCharsHint')}</p>
         <p className="cmv-muted">{reduction.recent.length === 0 ? t('reductionNoRecent') : t('reductionRecent')}</p>
@@ -416,7 +432,7 @@ function ReductionLine({ reduction, t }: { reduction: ReductionReadout; t: Inspe
         {skip !== null && <p className="cmv-muted">{t('reductionSkip')}：{skip}</p>}
         {reduction.notes.map((note, index) => <p key={index} className="cmv-muted">{note}</p>)}
       </div>
-    </details>
+    </Drill>
   </>
 }
 
@@ -441,7 +457,7 @@ function TeamMemberDetails({ member, api, t, renderContent }: { member: TeamUsag
   const checkpoint = inspection?.compactions.findLast(entry => entry.kind === 'compact' && entry.applied && entry.checkpoint)?.checkpoint
   const parts = inspection?.parts ?? []
   return <>
-    <button type="button" className="cmv-team-member-more" aria-expanded={open} disabled={member.status !== 'ready'} onClick={() => setOpen(value => !value)}>{t('teamDetails')}</button>
+    <Drill buttonClass="cmv-team-member-more" title={t('teamDetails')} open={open} onChange={setOpen} disabled={member.status !== 'ready'}>
     {open && <div className="cmv-team-member-detail">
       {loading ? <p className="cmv-muted">{t('summaryLoading')}</p> : error ? <div className="cmv-error" role="alert"><p>{error}</p><Button size="sm" onClick={() => setRetry(value => value + 1)}>{t('retry')}</Button></div> : inspection && <>
         <div className="cmv-team-detail-usage"><div className="cmv-team-detail-block"><strong>{t('teamComponents')}</strong>
@@ -458,6 +474,7 @@ function TeamMemberDetails({ member, api, t, renderContent }: { member: TeamUsag
         </div>
       </>}
     </div>}
+    </Drill>
   </>
 }
 
@@ -472,7 +489,6 @@ function teamSummaryAmount(member: TeamUsageMemberReadout, t: InspectorText) {
 
 function TeamRequestDetails({ member, t }: { member: TeamUsageMemberReadout; t: InspectorText }) {
   const [expanded, setExpanded] = useState(false)
-  const id = useId()
   const readable = member.status === 'ready'
   const open = expanded && readable
   const rows = member.recentRequests
@@ -480,8 +496,7 @@ function TeamRequestDetails({ member, t }: { member: TeamUsageMemberReadout; t: 
   const headings = [['teamRequestTime', 'teamRequestTime'], ['teamRequestUncached', 'uncached'], ['teamRequestCacheRead', 'read'],
     ['teamRequestCacheWrite', 'write'], ['output', 'output'], ['teamRequestTotal', 'teamRequestTotal']] as const
   return <div className="cmv-team-requests">
-    <Button size="sm" variant="ghost" className="cmv-team-requests-button" disabled={!readable} aria-expanded={open} aria-controls={id} onClick={() => setExpanded(value => !value)}>{t('teamRequestDetails')}</Button>
-    <div id={id} hidden={!open}>
+    <Drill title={t('teamRequestDetails')} className="cmv-team-requests" buttonClass="cmv-team-requests-button" disabled={!readable} open={open} onChange={setExpanded}>
       {open && (rows === undefined ? <p className="cmv-muted">{t('teamRequestsUnavailable')}</p>
         : rows.length === 0 ? <p className="cmv-muted">{t('noRequest')}</p>
           : <table aria-label={t('recentRequests')}>
@@ -499,7 +514,7 @@ function TeamRequestDetails({ member, t }: { member: TeamUsageMemberReadout; t: 
               </tr>
             })}</tbody>
           </table>)}
-    </div>
+    </Drill>
   </div>
 }
 
@@ -651,7 +666,7 @@ export function UsageComposition({ data, t, api, target, renderMemberContent }: 
 
 export function UsageDetails({ data, t, onCut, capacity }: { data: Inspection; t: InspectorText; onCut: (seq: number) => void; capacity?: CompactCapacity | null }) {
   const recent = data.requests.at(-1)
-  return <details className="cmv-card cmv-data-basis"><summary>{t('dataBasis')}</summary><div>
+  return <Drill className="cmv-card cmv-data-basis" title={t('dataBasis')}><div>
     {recent && <p className="cmv-muted">{t('recent')} · {recent.turn} {t('turn')} · {recent.step} {t('step')}</p>}
     {!data.historical && <div className="cmv-growth cmv-muted"><span>{t('growthBasis')}</span>{(['sinceCompaction', 'lastToolResult'] as const).map(key => {
       const delta = data.contextGrowth?.[key]
@@ -674,6 +689,6 @@ export function UsageDetails({ data, t, onCut, capacity }: { data: Inspection; t
     </div>}
     {data.efficiency && <EfficiencyLine efficiency={data.efficiency} t={t}/>}
     {data.reduction ? <ReductionLine reduction={data.reduction} t={t}/> : data.historical ? <p className="cmv-muted cmv-summary-usage">{t('histUnavailable')}</p> : null}
-    {data.requests.length > 0 && <details className="cmv-request-details"><summary>{t('requests')} · {data.requestCount}</summary><div><table><thead><tr><th>{t('record')}</th><th>{t('input')}</th><th>{t('output')}</th><th>{t('read')}</th></tr></thead><tbody>{[...data.requests].reverse().map(request => <tr key={request.seq}><td><button type="button" onClick={() => onCut(request.seq)}>{request.turn} / {request.step}</button></td><td>{formatTokens(request.input)}</td><td>{formatTokens(request.output)}</td><td>{formatTokens(request.cacheRead)}</td></tr>)}</tbody></table></div></details>}
-  </div></details>
+    {data.requests.length > 0 && <Drill className="cmv-request-details" title={<>{t('requests')} · {data.requestCount}</>}><div><table><thead><tr><th>{t('record')}</th><th>{t('input')}</th><th>{t('output')}</th><th>{t('read')}</th></tr></thead><tbody>{[...data.requests].reverse().map(request => <tr key={request.seq}><td><button type="button" onClick={() => onCut(request.seq)}>{request.turn} / {request.step}</button></td><td>{formatTokens(request.input)}</td><td>{formatTokens(request.output)}</td><td>{formatTokens(request.cacheRead)}</td></tr>)}</tbody></table></div></Drill>}
+  </div></Drill>
 }

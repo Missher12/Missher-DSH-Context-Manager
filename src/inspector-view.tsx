@@ -1,3 +1,6 @@
+import { Pages } from './pages.tsx'
+import controls from './controls.css'
+import { Drill } from './pages.tsx'
 import { formatPercent, capacityTokens } from './policy.ts'
 /** A read-only, single-page context view registered after the native trajectory. */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
@@ -118,7 +121,7 @@ function idleStatusLabel(value: IdleStatus | IdleDiagnosticValue): InspectorLoca
   }
   switch (value.status) {
     case 'waiting': return value.reasonCode === 'model_pending' ? 'idleModelPending' : 'idleWait'
-    case 'scheduled': return 'idleScheduled'
+    case 'scheduled': return value.reasonCode === 'offpeak' ? 'idleWaitingOffpeak' : 'idleScheduled'
     case 'checking': return 'idleChecking'
     case 'compacting': return 'idleCompacting'
     case 'completed': return 'idleCompleted'
@@ -261,7 +264,7 @@ function RequestStatus({ data, policy, stale, bindingMode, t }: { data: Inspecti
   const bindingUnconfirmed = mode === 'unknown' || mode === 'unavailable'
   const status = stale ? 'stale' : data.historical ? 'historical' : bindingUnconfirmed ? 'unknown'
     : !contextGate || (policy && !policy.enabled) ? 'requestGateOff' : !gate || !reading ? 'unknown' : reading.tokens >= gate.admission ? 'compactFirst' : 'continue'
-  const source = gate ? gate.admissionSource === 'absolute' ? t('gateAbsolute') : gate.admissionSource === 'hard' ? t('gateHard') : t('gatePercent') : ''
+  const source = gate ? t(({ absolute: 'gateAbsolute', hard: 'gateHard', percent: 'gatePercent', session: 'gateSession' } as const)[gate.admissionSource]) : ''
   const effectiveCapacity = policy && gate ? capacityTokens(policy,gate.window) : null
   const recent = data.requests.at(-1)
   const recentWindow = requestWindow(data, recent)
@@ -291,13 +294,30 @@ function InspectorLoading({ t }: { t: InspectorText }) {
   </div>
 }
 
+function ContentTools({ query, change, t }: { query: InspectQuery; change: (patch: Partial<InspectQuery>) => void; t: InspectorText }) {
+  const grouped = query.group === 'message' || query.group === 'instruction'
+  const filter = query.group ?? query.category
+  return <div className="cmv-content-tools">
+    <Input aria-label={t('search')} placeholder={t('search')} value={query.search}
+      onChange={(event: ChangeEvent<HTMLInputElement>) => change({ search: event.target.value.slice(0, 200) })}/>
+    <div className="cm-chips" role="group" aria-label={t('sort')}>
+      {(['size','position'] as const).map(sort => <button type="button" key={sort} aria-pressed={sort === query.sort}
+        onClick={() => change({sort})}>{t(sort)}</button>)}
+    </div>
+    <div className="cm-chips cm-categories" role="group" aria-label={t('types')}>
+      {grouped && query.group && <button type="button" aria-pressed="true">{t(query.group)}</button>}
+      {(['all', ...categories.map(item => item.id)] as const).map(category =>
+        <button type="button" key={category} aria-pressed={category === filter}
+          onClick={() => change({ group: undefined, category })}>{t(category)}</button>)}
+    </div>
+  </div>
+}
+
 function ContentBrowser({ data, query, change, api, target, loading, t, initialSelected }: { data: Inspection; initialSelected?: string; query: InspectQuery; change: (patch: Partial<InspectQuery>) => void; api: InspectorApi; target: string; loading: boolean; t: InspectorText }) {
   const [selected, setSelected] = useState(initialSelected ?? '')
   const [shown, setShown] = useState(4)
   const row = data.rows.slice(0, shown).find(item => item.id === selected) ?? data.rows[0]
-  const grouped = query.group === 'message' || query.group === 'instruction'
-  const filter = grouped ? `group:${query.group}` : query.group ?? query.category
-  return <div><div className="cmv-content-tools"><Input aria-label={t('search')} placeholder={t('search')} value={query.search} onChange={(event: ChangeEvent<HTMLInputElement>) => change({ search: event.target.value.slice(0, 200) })}/><select aria-label={t('types')} value={filter} onChange={event => { const value = event.target.value; change(value.startsWith('group:') ? { group: value.slice(6) as ContextGroup, category: 'all' } : { group: undefined, category: value as Category | 'all' }) }}><option value="all">{t('all')}</option>{grouped && query.group && <option value={`group:${query.group}`}>{t(query.group)}</option>}{categories.map(item => <option key={item.id} value={item.id}>{t(item.id)}</option>)}</select><select aria-label={t('sort')} value={query.sort} onChange={event => change({ sort: event.target.value as InspectQuery['sort'] })}><option value="size">{t('size')}</option><option value="position">{t('position')}</option></select></div>
+  return <div>
     <div className="cmv-content-layout"><div className="cmi-content-list" aria-label={t('content')}>{data.rows.slice(0, shown).map(item => <button type="button" key={item.id} aria-pressed={row?.id === item.id} onClick={() => setSelected(item.id)}><span className="cmv-row-title"><i data-category={item.category}/><strong>{item.title}</strong><b>{formatTokens(item.tokens)} <small>· {formatPercent(item.tokens,contextWindow(data))}</small></b></span><span className="cmv-muted">{t(item.category)}{item.current ? '' : ` · ${t('replaced')}`}</span></button>)}{!data.rows.length && <div className="cmv-empty">{t('emptyContents')}</div>}{shown < data.rows.length && <Button size="sm" variant="ghost" onClick={() => setShown(value => value + 4)}>{t('more')}</Button>}</div>{row ? <ContentDetail key={`${target}:${data.cutSeq}:${row.id}`} target={target} cutSeq={data.cutSeq} row={row} api={api} t={t} window={contextWindow(data)}/> : <div className="cmv-empty">{t('selectContent')}</div>}</div>
     <div className="cmv-content-footer"><label className="cmv-checkbox"><input type="checkbox" checked={query.archived} onChange={event => change({ archived: event.currentTarget.checked })}/><span>{t('archived')}</span></label><div className="cmv-pagination"><Button size="sm" disabled={loading || data.offset === 0} onClick={() => change({ offset: Math.max(0, data.offset - data.pageSize) })}>{t('previous')}</Button><span>{data.total ? data.offset + 1 : 0}–{Math.min(data.offset + Math.min(shown, data.rows.length), data.total)} / {exactTokens(data.total)}</span><Button size="sm" disabled={loading || data.offset + data.pageSize >= data.total} onClick={() => change({ offset: data.offset + data.pageSize })}>{t('nextPage')}</Button></div></div>
   </div>
@@ -307,7 +327,6 @@ function ContentBrowser({ data, query, change, api, target, loading, t, initialS
 export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }: ContextViewInjected) {
   const t = useMemo(() => inspectorText(locale), [locale])
   const viewRef = useReadonlyView(target)
-  const contentRef = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState(false)
   const [selectedContent, setSelectedContent] = useState('')
   const [selectedCompaction, setSelectedCompaction] = useState<(ContentRow & { initial?: StoredContent; cutSeq: number; sessionId: string; historicalCut: number | null }) | null>(null)
@@ -316,17 +335,15 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
   const [idleBinding, setIdleBinding] = useState<BindingSnapshot | null>(null)
   const [idleDiagnostics, setIdleDiagnostics] = useState<IdleDiagnostic | null>(null)
   const [idleStatus, setIdleStatus] = useState<{ target: string; value: IdleStatus | null } | null>(null)
-  const [runDetailsTarget, setRunDetailsTarget] = useState('')
   const [copyFeedback, setCopyFeedback] = useState('')
   const [copyFailed, setCopyFailed] = useState(false)
   const recordsRef = useRef<HTMLDivElement>(null)
-  const checkpointRef = useRef<HTMLElement>(null)
   const copyGeneration = useRef(0)
   const copyTarget = useRef(target)
   copyTarget.current = target
   useEffect(() => {
     copyGeneration.current++
-    setExpanded(false); setSelectedContent(''); setSelectedCompaction(null); setOpenLatest(0); setIdleCapacity(null); setIdleBinding(null); setIdleDiagnostics(null); setIdleStatus(null); setRunDetailsTarget(''); setCopyFeedback(''); setCopyFailed(false)
+    setExpanded(false); setSelectedContent(''); setSelectedCompaction(null); setOpenLatest(0); setIdleCapacity(null); setIdleBinding(null); setIdleDiagnostics(null); setIdleStatus(null); setCopyFeedback(''); setCopyFailed(false)
     return () => { copyGeneration.current++ }
   }, [target])
   const reportIdleDiagnostics = useCallback((value: Omit<IdleDiagnostic, 'signature'>) => {
@@ -336,7 +353,6 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
   const reportIdleStatus = useCallback((target: string, value: IdleStatus | null) => {
     setIdleStatus(current => current?.target === target && current.value === value ? current : { target, value })
   }, [])
-  const scrollToContent = useRef(false)
   const [query, setQuery] = useState<InspectQuery>({ sessionId: target, ...defaultQuery })
   const [data, setData] = useState<{ value: Inspection; key: string } | null>(null)
   const [requestState, setRequestState] = useState<{ key: string; loading: boolean; error: string }>({ key: '', loading: true, error: '' })
@@ -448,19 +464,16 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
     }, 200)
     return () => { clearTimeout(timer); controller.abort() }
   }, [api, effective, key, automatic, retry, target, t])
-  useEffect(() => {
-    if (safeData && scrollToContent.current && contentRef.current) { contentRef.current.scrollIntoView?.({ block: 'start' }); scrollToContent.current = false }
-  }, [safeData])
   function openCheckpoint(row: ContentRow, initial?: StoredContent) {
     if (safeData) setSelectedCompaction({ ...row, initial, sessionId: target, cutSeq: initial?.pages[0]?.cutSeq ?? safeData.cutSeq, historicalCut: effective.atSeq })
   }
-  function change(patch: Partial<InspectQuery>) { setQuery({ ...effective, offset: 0, ...patch }) }
-  function showGroup(group: ContextGroup) { setExpanded(true); scrollToContent.current = true; change({ group, category: 'all', archived: false, search: '' }) }
+  function change(patch: Partial<InspectQuery>) { setSelectedContent(''); setQuery({ ...effective, offset: 0, ...patch }) }
+  function showGroup(group: ContextGroup) { setExpanded(true); change({ group, category: 'all', archived: false, search: '' }) }
   function showCut(seq: number) { change({ ...defaultQuery, group: undefined, atSeq: seq }) }
-  useEffect(() => { if (selectedCompaction) checkpointRef.current?.scrollIntoView?.({ block: 'nearest' }) }, [selectedCompaction])
   return <section ref={viewRef} className="cmv-view" aria-label={t('title')}>
-    <style data-plugin="dsh-context-manager" data-plugin-css="dsh-context-manager/inspector">{css}</style>
+    <style data-plugin="dsh-context-manager" data-plugin-css="dsh-context-manager/inspector">{controls + css}</style>
     <div className="cmv-inner">
+      <Pages key={target} reset={effective.atSeq} backLabel={locale.startsWith('zh') ? '返回' : 'Back'}>
       <header className="cmv-hero">
         <div className="cmv-hero-title">
           <h2>{t('title')}</h2>
@@ -489,24 +502,31 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
           <UsageComposition data={safeData} t={t} api={api} target={target}
             renderMemberContent={(memberData, row) => <ContentDetail key={`${memberData.sessionId}:${memberData.cutSeq}:${row.id}`} target={memberData.sessionId} cutSeq={memberData.cutSeq} row={row} api={api} t={t} window={contextWindow(memberData)}/>}/>
           <SummaryCard key={JSON.stringify([target, latestCheckpoint?.id, effective.atSeq])} entry={latestCheckpoint} previous={previousCheckpoint} target={target} cutSeq={safeData.cutSeq} api={api} t={t} onOpen={openCheckpoint}/>
-          {selectedCompaction?.sessionId === target && selectedCompaction.historicalCut === effective.atSeq && selectedCompaction.seq <= safeData.cutSeq && <article ref={checkpointRef} className="cmv-card cmv-checkpoint-reader">
-            <div className="cmv-heading"><h3>{t('checkpointContent')}</h3><Button size="sm" variant="ghost" onClick={() => setSelectedCompaction(null)}>{t('closeCheckpoint')}</Button></div>
+          <Drill external title={t('checkpointContent')} open={!!selectedCompaction} onChange={on => { if (!on) setSelectedCompaction(null) }}>
+          {selectedCompaction?.sessionId === target && selectedCompaction.historicalCut === effective.atSeq && selectedCompaction.seq <= safeData.cutSeq && <article className="cmv-card cmv-checkpoint-reader">
             <ContentDetail key={`${target}:${selectedCompaction.cutSeq}:${selectedCompaction.id}`} target={target} cutSeq={selectedCompaction.cutSeq} row={selectedCompaction} initial={selectedCompaction.initial} api={api} t={t} window={contextWindow(safeData)}/>
           </article>}
+          </Drill>
           <div ref={recordsRef}><CompactionRecords key={target} data={safeData} t={t} openLatest={openLatest} onInspect={openCheckpoint}/></div>
-          <div ref={contentRef} className="cmv-card cmv-content"><div className="cmv-heading"><h3>{t(safeData.historical ? 'historicalContent' : 'content')} <span className="cmv-muted">{exactTokens(safeData.total)} {t('items')}</span></h3><Button size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{t(expanded ? 'collapseDetails' : 'expandDetails')}</Button></div>
+          <div className="cmv-card cmv-content"><div className="cmv-heading"><h3>{t(safeData.historical ? 'historicalContent' : 'content')} <span className="cmv-muted">{exactTokens(safeData.total)} {t('items')}</span></h3></div>
+            <button type="button" className="cm-drill" onClick={() => setExpanded(true)}><span className="cm-drill-title">{t('expandDetails')}</span><i aria-hidden="true"/></button>
             {!expanded && <div className="cmi-content-list cmv-preview">{safeData.rows.slice(0, 3).map(row => <button type="button" className="cmv-content-row" key={row.id} onClick={() => { setSelectedContent(row.id); setExpanded(true) }}><i className="cmv-content-dot" data-category={row.category}/><strong className="cmv-content-name">{row.title}</strong><span className="cmv-content-kind">{t(row.category)}</span><b className="cmv-content-value">{formatTokens(row.tokens)} <small>· {formatPercent(row.tokens,contextWindow(safeData))}</small></b></button>)}{!safeData.rows.length && <p className="cmv-muted">{t('emptyContents')}</p>}</div>}
-            {expanded && <div id="cmi-content-panel"><ContentBrowser key={`${target}:${key}`} initialSelected={selectedContent} data={safeData} query={effective} change={change} api={api} target={target} loading={loading} t={t}/></div>}
           </div>
         </div>
         <footer className="cmv-footer"><span>{t('updated')} {formatTime(safeData.sampledAt)}</span><span>{t('readonly')} · {t('record')} {safeData.cutSeq}</span></footer>
       </>}
-      <details className="cmv-card cmv-more">
-        <summary>{t('moreDetails')}</summary>
+      <Drill external title={t('content')} open={expanded} onChange={setExpanded}>
+        {expanded && <div id="cmi-content-panel">
+          <ContentTools query={effective} change={change} t={t}/>
+          {error && <div className="cmv-notice" role="alert">{error}<Button size="sm" onClick={() => setRetry(value => value + 1)}>{t('retry')}</Button></div>}
+          {safeData ? <ContentBrowser key={key} initialSelected={selectedContent} data={safeData} query={effective} change={change} api={api} target={target} loading={loading} t={t}/>
+            : loading && <p role="status">{t('statusRefreshing')}</p>}
+        </div>}
+      </Drill>
+      <Drill className="cmv-card cmv-more" title={t('moreDetails')}>
         <div className="cmv-more-body">
             {safeData && <RequestStatus data={safeData} policy={accepted.value?.policy} stale={requestStale} bindingMode={binding.mode} t={t}/>}
-            <details key={target} className="cmv-run-details" open={runDetailsTarget === target} onToggle={event => setRunDetailsTarget(event.currentTarget.open ? target : '')}>
-            <summary>{t('runDetails')}</summary>
+            <Drill key={target} className="cmv-run-details" title={t('runDetails')}>
               <div className="cmv-run-panel">
                 <div className="cmv-run-head"><span className="cmv-muted">{t('sampledAt')} {safeData ? formatTime(safeData.sampledAt) : '—'}{requestStale ? ` · ${error ? t('lastRead') : t('runRefreshing')}` : ''}</span><Button size="sm" variant="outline" disabled={!safeData} onClick={() => { void copyRunDiagnostics() }}>{t('copyDiagnostics')}</Button></div>
                 {copyFeedback && <p className={copyFailed ? 'cmv-error' : 'cmv-muted'} role={copyFailed ? 'alert' : 'status'}>{copyFeedback}</p>}
@@ -522,11 +542,11 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
                   <div><dt>{t('policyDiagnostic')}</dt><dd>{savedRequestPolicyDetails}</dd></div>
                 </dl>}
               </div>
-            </details>
+            </Drill>
             {safeData && <UsageDetails data={safeData} t={t} onCut={showCut} capacity={safeData.historical ? null : idleCapacity}/>}
           </div>
-        </details>
-
+        </Drill>
+      </Pages>
     </div>
   </section>
 }

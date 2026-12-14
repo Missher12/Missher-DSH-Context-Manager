@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { canonicalHeader, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { canonicalHeader } from './session-store.ts'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-compaction/types'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'

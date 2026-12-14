@@ -9,7 +9,7 @@ const compiled = await build({
   bundle: true, write: false, platform: 'node', format: 'esm', target: 'es2022',
   tsconfigRaw: { compilerOptions: { target: 'ES2022' } },
 })
-const { planWorkingSet, validateWorkingCandidate, continuationHeadroom, checkpointOutputBudget } = await import(
+const { planWorkingSet, preferIncremental, validateWorkingCandidate, continuationHeadroom, checkpointOutputBudget } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`,
 )
 const policyCompiled = await build({
@@ -25,6 +25,41 @@ const node = (seq, tokens, extra = {}) => ({ seq, tokens, protected: false,
   balancedBefore: true, balancedAfter: true, ...extra })
 const limits = (total, extra = {}) => ({ total, admission: 180000, hard: 190000,
   recentTokens: 20000, summaryTokens: 8000, ...extra })
+
+test('incremental selection keeps the same tail, skips a saved prefix, then consolidates within the aggregate cap', () => {
+  for (const count of [1, 2, 3]) {
+    const nodes = [node(1, 12000, { protected: true }),
+      ...Array.from({ length: count }, (_, i) => node(90 + i, 900, { checkpoint: true })),
+      node(15, 30000), node(16, 12000), node(17, 14000), node(18, 1000, { protected: true })]
+    const l = limits(nodes.reduce((sum, n) => sum + n.tokens, 0), { aggregateCheckpointTokens: 8000, resumeHeadroom: 2500 })
+    const full = planWorkingSet(nodes, l)
+    const result = preferIncremental(nodes, l, full)
+    assert.equal(result.start, count < 3 ? 15 : 90)
+    assert.equal(result.end, 16)
+    assert.equal(result.retainedTokens, 14000)
+    assert.equal(result.checkpoints.retained, count < 3 ? count * 900 : 0)
+    assert.ok(result.summaryTokens + result.checkpoints.retained + 128 <= 8000)
+    validateWorkingCandidate(result, result.summaryTokens + 128)
+    for (const change of [{overflow:true}, {completionTarget:20000}, {aggregateCheckpointTokens:1200}]) {
+      const constrained = {...l,...change}
+      const base = planWorkingSet(nodes, constrained)
+      assert.equal(preferIncremental(nodes, constrained, base), base)
+    }
+  }
+})
+
+test('incremental selection never cuts a pair, drops a middle node, or trades the working tail for a prefix', () => {
+  const l = limits(54000, {aggregateCheckpointTokens:8000})
+  for (const nodes of [
+    [node(3, 1000, { checkpoint: true, balancedAfter: false }), node(4, 38000, { balancedBefore: false }), node(5, 15000)],
+    [node(3, 18000), node(8, 1000, { checkpoint: true }), node(4, 20000), node(5, 15000)],
+    [node(9, 4000, { checkpoint: true }), node(4, 200), node(5, 19800), node(7, 30000, { protected:true })],
+  ]) {
+    const base = planWorkingSet(nodes,l)
+    assert.ok(base)
+    assert.equal(preferIncremental(nodes,l,base),base)
+  }
+})
 const selected = (nodes, plan) => {
   assert.ok(plan)
   return nodes.slice(nodes.findIndex(n => n.seq === plan.start), nodes.findIndex(n => n.seq === plan.end) + 1)

@@ -34,10 +34,12 @@
  */
 
 import { createHash } from 'node:crypto'
-import { canonicalHeader, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { canonicalHeader } from './session-store.ts'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm/assistant-stream'
 import type {} from '@deepseek-ai/dsh-llm-retry'
-import { periodAt, type Period } from './deepseek-period.ts'
+import type {} from '@deepseek-ai/dsh-compaction/types'
+import { periodAt, tariffAt, modelPrice, type ModelPrice, type Period, type HolidayYear, type Tariff } from './deepseek-period.ts'
 
 /** The Host's cumulative projection, accepted as the authoritative total. */
 export interface HostUsageReference {
@@ -88,6 +90,9 @@ export interface UsageTotals {
 /** Complete route/time aggregates used for cost estimates; unlike request details, never truncated. */
 export interface CostUsageGroup {
   readonly period: Period
+  readonly tariffSince: number | null
+  readonly price: ModelPrice | null
+  readonly crossedPeriod: boolean
   readonly provider: string
   readonly model: string
   readonly routeKnown: boolean
@@ -136,6 +141,8 @@ export interface Attribution {
   readonly maintenanceSuspects: number
   /** Per-route and per-record-time totals across every settled slot. */
   readonly costUsage: readonly CostUsageGroup[]
+  /** Confirmed LLM calls only, deduplicated by compaction id. Never add ledger totals to their price. */
+  readonly summaryUsage: readonly CostUsageGroup[]
   /** Cache read share of measured input; null when nothing measurable was reported. */
   readonly cacheHitRatio: number | null
   readonly requests: readonly RequestRow[]
@@ -144,6 +151,7 @@ export interface Attribution {
 }
 
 export interface RequestRow {
+  readonly priceTime?: number
   readonly seq: number
   readonly time: number
   readonly turn: number
@@ -185,6 +193,7 @@ interface Sample {
 }
 
 interface Slot {
+  priceTime: number
   turn: number; step: number; seq: number; time: number
   /** Retry index within this turn/step, captured when the slot was created. */
   retry: number
@@ -264,22 +273,33 @@ function totalsOf(slots: readonly Slot[], retries: number): UsageTotals {
     cacheInclusiveInput: { sum: inclusiveSum, reported: inclusiveReported, missing: inclusiveMissing }, complete }
 }
 
-function costUsageOf(slots: readonly Slot[]): CostUsageGroup[] {
+type PricedSample = Pick<Slot, 'provider' | 'model' | 'routeKnown' | 'time' | 'priceTime' | 'suspect' | 'sample'>
+
+// The host records a settlement after streaming. Prefer the earliest observed
+// response in that attempt, never the potentially stale session route header.
+function observedTime(first: number | undefined, settled: number): number {
+  return first !== undefined && Number.isSafeInteger(first) && first > 0 && first <= settled ? first : settled
+}
+
+function costUsageOf(slots: Iterable<PricedSample>, changes?: readonly Tariff[], calendars?: readonly HolidayYear[]): CostUsageGroup[] {
   type MutableGroup = {
-    period: Period; provider: string; model: string; routeKnown: boolean; maintenanceSuspect: boolean
+    period: Period; tariffSince: number | null; price: ModelPrice | null; crossedPeriod: boolean; provider: string; model: string; routeKnown: boolean; maintenanceSuspect: boolean
     settledAttempts: number; withoutUsage: number
     uncachedInput: FieldTotal; cacheRead: FieldTotal; cacheWrite: FieldTotal; output: FieldTotal
   }
   const groups = new Map<string, MutableGroup>()
   for (const slot of slots) {
-    const period = periodAt(Number.isFinite(slot.time) ? slot.time : Number.NaN)
-    const key = JSON.stringify([period, slot.provider, slot.model, slot.routeKnown, slot.suspect])
+    const tariff = tariffAt(slot.priceTime, changes)
+    const period = periodAt(slot.priceTime, tariff?.rule, calendars)
+    const tariffSince = tariff?.since ?? null
+    const key = JSON.stringify([period, tariffSince, slot.provider, slot.model, slot.routeKnown, slot.suspect])
     let group = groups.get(key)
     if (!group) {
-      group = { period, provider: slot.provider, model: slot.model, routeKnown: slot.routeKnown, maintenanceSuspect: slot.suspect,
+      group = { period, tariffSince, price: modelPrice(slot.model, slot.priceTime, changes), crossedPeriod: false, provider: slot.provider, model: slot.model, routeKnown: slot.routeKnown, maintenanceSuspect: slot.suspect,
         settledAttempts: 0, withoutUsage: 0, uncachedInput: emptyField(), cacheRead: emptyField(), cacheWrite: emptyField(), output: emptyField() }
       groups.set(key, group)
     }
+    if (slot.priceTime !== slot.time && ((tariffAt(slot.time, changes)?.since ?? null) !== tariffSince || periodAt(slot.time, tariff?.rule, calendars) !== period)) group.crossedPeriod = true
     group.settledAttempts++
     if (isEmptySample(slot.sample)) { group.withoutUsage++; continue }
     for (const field of FIELD_ORDER) {
@@ -302,6 +322,8 @@ function costUsageOf(slots: readonly Slot[]): CostUsageGroup[] {
 export function attributeSession(events: readonly SessionEvent[], options: {
   readonly host?: HostUsageReference
   readonly summary?: SummaryReference
+  readonly tariffs?: readonly Tariff[]
+  readonly calendars?: readonly HolidayYear[]
   /**
    * Collect and report request-prefix fingerprint diagnostics. `false` keeps
    * every business usage number and only stops the fingerprint work, so the
@@ -316,6 +338,8 @@ export function attributeSession(events: readonly SessionEvent[], options: {
   // close only releases the turn it actually owned.
   const compactionTurns = new Map<string, number | null>()
   const openTurns = new Map<number, number>()
+  const summaryStarts = new Map<string, number>()
+  const summaries = new Map<string, PricedSample>()
   const retryIndex = new Map<string, number>()
   const changes: BudgetChange[] = []
   let fingerprint: Fingerprint | undefined
@@ -330,10 +354,23 @@ export function attributeSession(events: readonly SessionEvent[], options: {
   for (const event of events) {
     if (event.type === 'compaction/start') {
       compactionTurns.set(event.data.compactionId, event.data.turn)
+      summaryStarts.set(event.data.compactionId, event.time)
       if (event.data.turn !== null) openTurns.set(event.data.turn, (openTurns.get(event.data.turn) ?? 0) + 1)
       continue
     }
+    if (event.type === 'compaction/summary') {
+      const { compactionId, provider, model, usage, llmStreamCall } = event.data
+      if (llmStreamCall === true && compactionId && (!summaries.has(compactionId) || usage !== undefined)) {
+        summaries.set(compactionId, {
+          provider, model, routeKnown: true, time: event.time, suspect: false,
+          priceTime: observedTime(summaryStarts.get(compactionId), event.time),
+          sample: sampleOf(usage as unknown as Record<string, unknown> | undefined),
+        })
+      }
+      continue
+    }
     if (event.type === 'compaction/end') {
+      summaryStarts.delete(event.data.compactionId)
       const turn = compactionTurns.get(event.data.compactionId)
       compactionTurns.delete(event.data.compactionId)
       if (turn !== null && turn !== undefined) {
@@ -391,6 +428,8 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     const { turn, step } = event.data
     const key = `${turn}:${step}`
     const sample = usageOf(event)
+    const first = event.data.stream?.[0]
+    const priceTime = observedTime(first?.type === 'chunk' ? first.time : first?.time0, event.time)
     const settledBy = event.type === 'assistant/message' ? 'message' : 'attempt'
     const source = event.type === 'assistant/message' ? event.data.message.source : undefined
     const named = source?.provider !== undefined && source.model !== undefined
@@ -400,7 +439,7 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     const suspect = openTurns.has(turn)
     const held = open.get(key)
     if (held === undefined) {
-      const created: Slot = { turn, step, seq: event.seq, time: event.time, retry: retryIndex.get(key) ?? 0,
+      const created: Slot = { turn, step, priceTime, seq: event.seq, time: event.time, retry: retryIndex.get(key) ?? 0,
         settledBy, provider, model, routeKnown, suspect, sample: sample ?? emptySample() }
       open.set(key, created)
       slots.push(created)
@@ -413,10 +452,12 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     held.suspect = held.suspect || suspect
     held.seq = event.seq
     held.time = event.time
+    if (sample !== undefined) held.priceTime = priceTime
     if (sample !== undefined && !sameSample(sample, held.sample)) held.sample = sample
   }
   const mirrored = totalsOf(slots, retries)
   const rows: RequestRow[] = slots.slice(-200).map(slot => ({
+    ...(slot.priceTime === slot.time ? {} : { priceTime: slot.priceTime }),
     seq: slot.seq, time: slot.time, turn: slot.turn, step: slot.step, settledBy: slot.settledBy, retry: slot.retry,
     routeKnown: slot.routeKnown, provider: slot.provider, model: slot.model,
     uncachedInput: slot.sample.uncachedInput, cacheRead: slot.sample.cacheRead,
@@ -444,7 +485,8 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     ...(summary === undefined ? {} : { summaryAndRepair: { ...summary, purposeSplit: false as const,
       note: '现有摘要总账的累计值，含失败与取消尝试；账本没有持久用途字段，摘要与修复合计显示、历史用途未细分，也不与合并后的 compaction/summary 重复相加' } }),
     maintenanceSuspects,
-    costUsage: costUsageOf(slots),
+    costUsage: costUsageOf(slots, options.tariffs, options.calendars),
+    summaryUsage: costUsageOf(summaries.values(), options.tariffs, options.calendars),
     cacheHitRatio: measuredInput > 0 ? measuredRead / measuredInput : null,
     requests: rows,
     fingerprint: fingerprint ?? null,

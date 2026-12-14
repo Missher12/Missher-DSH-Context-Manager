@@ -14,7 +14,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { TokenMeter, TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 
-export interface SummaryInput { readonly messages: readonly Message[]; readonly tools?: readonly ToolSchema[] }
+export interface SummaryInput {
+  readonly messages: readonly Message[]
+  readonly tools?: readonly ToolSchema[]
+  /** Local provenance, never sent to the provider. */
+  readonly sourceSeqs?: readonly SessionSeq[]
+}
 interface SummaryResult {
   summary: ContentBlock[]; rawOutput: ContentBlock[]; llmStreamCall: true
   provider: string; model: string; maxTokens?: number; usage?: TokenUsage
@@ -35,6 +40,10 @@ interface Options {
 class SurfaceChangedError extends Error {}
 
 const PREAMBLE = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
+
+export function checkpointContent(summary: readonly ContentBlock[]): ContentBlock[] {
+  return [{ type: 'text', text: `${PREAMBLE}\n\n<compacted-summary>` }, ...summary, { type: 'text', text: '</compacted-summary>' }]
+}
 
 function selection(session: Session, start: SessionSeq, end: SessionSeq) {
   const nodes = session.surface.nodes, first = nodes.indexOf(start), last = nodes.indexOf(end)
@@ -71,7 +80,7 @@ function prepare(deps: Dependencies, session: Session, start: SessionSeq, end: S
   return { ...span, measurement, priced,
     shadowedTokenCount: priced.reduce((n, row) => n + row.heuristicTokens, 0),
     routeTokens: priced.reduce((n, row) => n + row.tokens, 0),
-    input: { messages: system === null ? messages : [system, ...messages], ...(tools === undefined ? {} : { tools }) },
+    input: { sourceSeqs: span.seqs, messages: system === null ? messages : [system, ...messages], ...(tools === undefined ? {} : { tools }) },
   }
 }
 
@@ -119,7 +128,7 @@ export async function compactContextRegion(
     }
     signal.throwIfAborted()
     const checkpoint = createUserMessage({ source: compactCheckpointSource(lifecycle.compactionId, options.sourceCommandId),
-      content: [{ type: 'text', text: `${PREAMBLE}\n\n<compacted-summary>` }, ...summary.summary, { type: 'text', text: '</compacted-summary>' }] })
+      content: checkpointContent(summary.summary) })
     if (deps.meter.estimateMessage(checkpoint) >= prepared.routeTokens) throw new Error('摘要没有缩小所选上下文，原文保留')
     stable(deps, session, prepared, options.idle)
     deps.validateCandidate?.(agent, start, end, checkpoint, prepared.measurement)

@@ -7,6 +7,7 @@ import { defaults, normalizePolicy, validatePolicy, type Policy } from './policy
 import { diagnosticsProjection } from './diagnostics.ts'
 import type { CompactPhase, IdleStatus } from './idle-types.ts'
 import { IdleStore, type IdleRecord } from './idle-store.ts'
+import { idleSkipReasons } from './idle-strategy.ts'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import { SummaryLedger } from './summary-ledger.ts'
 import { join, isAbsolute } from 'node:path'
@@ -26,6 +27,8 @@ import { CONTEXT_ENGINE_MODULE, CONTEXT_MANAGER_ORIGIN, hostCapabilityReadout, i
 import { registerContextCompaction } from './registration.ts'
 import { CONTEXT_MANAGER_VERSION } from './version.ts'
 import { ContextEngine } from './engine.ts'
+import { ContextBudget } from './session-budget.ts'
+import { DailyPrices } from './price-sync.ts'
 
 declare module '@deepseek-ai/cordis' { interface Context { contextManager: ContextManager } }
 export interface Config { policy: Volatile<Policy> }
@@ -61,6 +64,7 @@ export default class ContextManager extends Service {
   private readonly ownerFiber: Fiber
   idleStore!: IdleStore
   summaryLedger!: SummaryLedger
+  prices?: DailyPrices
   compactionCycles!: CompactionCycles
   /** Additive durable call outcomes; the v1 cycle table keeps its shape and semantics. */
   summaryOperations!: SummaryOperations
@@ -148,6 +152,9 @@ export default class ContextManager extends Service {
     ctx.inject(['sessionProjections'], child => {
       child.sessionProjections.register(diagnosticsProjection)
     })
+    this.ctx.inject(['contextManager', 'storageDomain', 'agents', 'sessions', 'llm', 'typert'], child => {
+      void Promise.resolve(child.plugin(ContextBudget)).catch(error => child.logger.warn('会话预算暂不可用：%s', error))
+    })
     const reduction = registerToolResultReduction(ctx, () => this.snapshot(), () => this.archive$(),
       agent => this.isEnhancedAgent(agent) || this.isNativeBasicAgent(agent))
     this.reductionStats = reduction.stats
@@ -219,6 +226,15 @@ export default class ContextManager extends Service {
       try { await close() }
       finally { for (const release of releases) await release() }
     })
+    // Restore the profile's tariff history before the Inspector sees it. Network I/O
+    // runs in the background and is never part of the request or compaction path.
+    if (profile && isAbsolute(profile.dir)) {
+      try {
+        const prices = await DailyPrices.open(this.ctx.storageDomain)
+        this.prices = prices
+        this.ctx.effect(() => () => prices.close(), 'context-manager: daily prices')
+      } catch { this.ctx.logger.warn('计费缓存无法打开，暂用内置时段和单价') }
+    }
     // Wait until the Engine's runtime dependencies are active before exposing
     // the provider to preset selection. The injected child is lifecycle-owned
     // by this Manager Context; registration itself remains owned by this exact
@@ -449,6 +465,7 @@ export default class ContextManager extends Service {
       disabled: '闲置自动压缩已关闭', interrupted: '上次整理被中断，费用状态未知；本轮不自动重试',
       history_changed: '会话内容已变化，旧闲置计划已取消', completed: '闲置压缩已完成', recovered_commit: '已恢复上次成功压缩记录',
       below_threshold: '未达到闲置整理门槛，本轮无需压缩', background: '后台任务尚未结束，本轮未整理',
+      ...idleSkipReasons,
       model_pending: '已选择新模型；下一条普通任务使用后，完成时重新计时', model_changed: '模型选择已变化，旧闲置计划已取消', host_capability_missing: '当前环境无法保证压缩用量落盘，请检查插件数据目录；任务原文保留', pruned: '旧工具结果已整理，无需生成摘要', no_range: '没有可安全缩减的历史内容', other_compaction: '其他压缩已处理，本轮不重复整理',
       new_input: '新消息已到达，旧计划已取消', running: '新任务正在执行', stopped: '会话已停止，本轮不再整理',
       failed: '上次闲置整理失败，本轮不再重试', state_changed: '会话状态已变化，旧计划已取消',

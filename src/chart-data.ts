@@ -27,7 +27,7 @@ export function percentages(values: readonly number[]): number[] {
 export function admissionBudget(data: Pick<Inspection, 'admission' | 'historical'>, policy?: Policy) {
   const reading = data.historical ? undefined : data.admission
   return policy && reading?.window != null && reading.outputReserve !== null
-    ? budget(policy, reading.window, reading.outputReserve) : null
+    ? budget(policy, reading.window, reading.outputReserve, reading.sessionBudget) : null
 }
 
 /** One denominator for charts and content at the same immutable cut. */

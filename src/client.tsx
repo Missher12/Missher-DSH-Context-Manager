@@ -1,4 +1,6 @@
-import { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ChangeEvent, type ComponentType, type ReactNode } from 'react'
+import { Drill, Pages } from './pages.tsx'
+import controls from './controls.css'
+import { useState, useEffect, useRef, useSyncExternalStore, type ComponentType, type ReactNode } from 'react'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { en, zh, type InspectorLocaleKey } from './inspector-locales.ts'
 import { settingsEn, settingsText, settingsZh, type SettingsLocaleKey, type SettingsText } from './settings-locales.ts'
@@ -12,10 +14,11 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
-import { Button, Input, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import * as uiPrimitives from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import { ContextInspectorView, type ContextViewInjected } from './inspector-view.tsx'
+import type { ContextDiagnostics } from './diagnostics-types.ts'
 import { PeakIndicator, type PeakIndicatorProps } from './peak-indicator.tsx'
 import { CompactionBanner, type CompactionBannerProps } from './compaction-banner.tsx'
 import type { ContentPage, ContentQuery, Inspection, InspectQuery, InspectorApi, SessionUsageReadout, TeamUsageReadout } from './inspector-types.ts'
@@ -85,10 +88,16 @@ export async function apply(ctx: Context) {
       inject: (sessionId: string): PeakIndicatorProps => {
         const id = sessionId as SessionId
         const session = ctx.sessions.binding(id)?.session
+        const diagnostics = session?.projections.faceOf('contextManagerDiagnostics')
         return {
           sessionId,
           directory: ctx.modelDirectories.directoryFor(id).store,
           usagePulse: session?.projections.faceOf('tokenUsage') ?? EMPTY_USAGE_PULSE,
+          // Compaction can finish while a session is idle, without another business request.
+          summaryPulse: diagnostics ? {
+            subscribe: callback => diagnostics.subscribe(callback),
+            getSnapshot: () => (diagnostics.getSnapshot() as ContextDiagnostics | undefined)?.compactions?.findLast(entry => entry.kind === 'compact')?.endSeq,
+          } : EMPTY_USAGE_PULSE,
           readUsage: signal => api.sessionUsage({ sessionId }, signal),
         }
       },
@@ -147,18 +156,13 @@ export function ContextPage({ form, compatibility, t = settingsText() }: { form:
                     : host.integration.state === 'inactive' ? 'statusInactive' : 'statusUnknown'
   const statusFailed = status === 'statusFailed' || status === 'statusSidecarFailed' || status === 'statusSidecarBlocked'
   return <section aria-label="上下文管理" className="dsh-context-settings">
-    <style data-plugin={STYLE_OWNER} data-plugin-css={`${STYLE_OWNER}/settings`}>{css}</style><h2 className="cm-title">{t('title')}</h2>
-    {!host && <div className="cm-detail cm-detail--loading">
-      <div className="cm-detail-summary" role="status">
-        <span className="cm-readiness">{t(status)}</span>
-        <span className="cm-disclosure-label cm-disclosure-placeholder" aria-hidden="true">{t('technicalDetails')}</span>
+    <style data-plugin={STYLE_OWNER} data-plugin-css={`${STYLE_OWNER}/settings`}>{controls + css}</style>
+    <ContextSettings form={form} t={t} header={<div className="cm-heading">
+      <h2 className="cm-title">{t('title')}</h2>
+      <div className={host ? 'cm-detail' : 'cm-detail--loading'}>
+        <span className="cm-readiness cm-detail-summary" data-ready={status === 'statusSidecarReady' || status === 'statusAvailable'} role={statusFailed ? 'alert' : 'status'}>{t(status)}</span>
       </div>
-    </div>}
-    {host && <details className="cm-detail">
-      <summary className="cm-detail-summary">
-        <span className="cm-readiness" role={statusFailed ? 'alert' : 'status'}>{t(status)}</span>
-        <span className="cm-disclosure-label">{t('technicalDetails')}</span>
-      </summary>
+    </div>} diagnostic={host && <Drill title={t('technicalDetails')} className="cm-detail-facts">
       <dl className="cm-facts">
         <dt>{t('hostVersion')}</dt><dd>{host.hostRuntime?.state === 'available' && host.hostRuntime.version ? host.hostRuntime.version : t('hostVersionUnknown')}</dd>
         <dt>{t('hostCapability')}</dt><dd>{t(host.state === 'supported' ? 'capabilitySupported' : host.state === 'unsupported' ? 'capabilityUnsupported' : 'capabilityUnknown')}</dd>
@@ -176,8 +180,7 @@ export function ContextPage({ form, compatibility, t = settingsText() }: { form:
         {requestPath.reason && <> · <code>{requestPath.reason}</code></>}</p>}
       {host.integration.reason && host.integration.reason !== host.reason && !registrationOptional &&
         <p className="cm-intro">{t('detailReason')}: {host.integration.reason}</p>}
-    </details>}
-    <ContextSettings form={form} t={t} />
+    </Drill>}/>
   </section>
 }
 
@@ -249,116 +252,33 @@ function toPolicy(draft: Draft): Policy {
   return { ...draft, ...fields }
 }
 
-type ContextValueFieldProps = {
-  id: string; label: string; hint: string; text: string; disabled: boolean; invalid: boolean
-  overridden: boolean; overriddenLabel: string; resetLabel: string; invalidLabel: string; numeric?: boolean; multiline?: boolean
-  choiceMenu?: ContextFieldMenu
-  onEdit: (text: string) => void; onReset: () => void
+function Label({ label, hint, id }: { label: string; hint?: string; id?: string }) {
+  return <div className="cm-copy"><span className="cm-label" id={id}>{label}</span>{hint && <span className="cm-note">{hint}</span>}</div>
 }
-type ContextSelectOption = { value: string; label: string }
-type ContextFieldMenu = { options: readonly ContextSelectOption[]; selectedId?: string; onSelect: (value: string) => void; triggerLabel: string }
-function AnchoredOptions({ options, selectedId, disabled, onSelect, renderAnchor, menuClass, measureRef }: {
-  options: readonly ContextSelectOption[]; selectedId?: string; disabled: boolean; onSelect: (value: string) => void
-  renderAnchor: (toggle: () => void, triggerRef: { current: HTMLButtonElement | null }, open: boolean) => ReactNode; menuClass?: string
-  measureRef?: { current: HTMLElement | null }
+
+function Segments({ id, label, value, options, disabled, onChange }: {
+  id: string; label: string; value: string; options: readonly {value: string; label: string; hint?: string}[]
+  disabled: boolean; onChange: (value: string) => void
 }) {
-  const [open, setOpen] = useState(false)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  const outsidePointer = useRef(false)
-  const restoreFocus = useRef(false)
-  useEffect(() => {
-    if (disabled && open) { restoreFocus.current = false; setOpen(false) }
-  }, [disabled, open])
-  useLayoutEffect(() => {
-    if (!open) return
-    const currentMenu = () => [...document.querySelectorAll<HTMLElement>('[role="menu"]')]
-      .filter(item => item.querySelector('.cm-context-menu-option')).at(-1) ?? null
-    const syncWidth = () => {
-      const panel = currentMenu()
-      const anchor = measureRef?.current ?? triggerRef.current
-      const width = anchor?.getBoundingClientRect().width ?? 0
-      if (!panel || width <= 0) return
-      const cssWidth = `${width}px`
-      if (panel.style.width === cssWidth && panel.style.minWidth === cssWidth) return
-      panel.style.width = cssWidth
-      panel.style.minWidth = cssWidth
-      panel.style.maxWidth = cssWidth
-      panel.style.boxSizing = 'border-box'
-      const view = document.defaultView
-      if (view) view.dispatchEvent(new view.Event('resize'))
-    }
-    const view = document.defaultView
-    syncWidth()
-    view?.addEventListener('resize', syncWidth)
-    return () => view?.removeEventListener('resize', syncWidth)
-  }, [open, measureRef])
-  useEffect(() => {
-    if (!open) {
-      if (restoreFocus.current) { triggerRef.current?.focus(); restoreFocus.current = false }
-      return
-    }
-    const menu = () => [...document.querySelectorAll<HTMLElement>('[role="menu"]')]
-      .filter(item => item.querySelector('.cm-context-menu-option')).at(-1) ?? null
-    const pointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null
-      const element = target as (HTMLElement & { closest?: (selector: string) => Element | null }) | null
-      outsidePointer.current = !(target && triggerRef.current?.contains(target)) && !element?.closest?.('[role="menu"]')
-      Promise.resolve().then(() => { outsidePointer.current = false })
-    }
-    const keyDown = (event: KeyboardEvent) => {
-      const list = menu()
-      if (!list?.contains(document.activeElement)) return
-      const entries = [...list.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')]
-      const current = entries.indexOf(document.activeElement as HTMLButtonElement)
-      if (current < 0 || !entries.length) return
-      let next = -1
-      if (event.key === 'ArrowDown') next = (current + 1) % entries.length
-      else if (event.key === 'ArrowUp') next = (current + entries.length - 1) % entries.length
-      else if (event.key === 'Home') next = 0
-      else if (event.key === 'End') next = entries.length - 1
-      if (next >= 0) { event.preventDefault(); entries[next]?.focus() }
-    }
-    const first = menu()?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
-    first?.focus()
-    document.addEventListener('pointerdown', pointerDown, true)
-    document.addEventListener('keydown', keyDown)
-    return () => {
-      document.removeEventListener('pointerdown', pointerDown, true)
-      document.removeEventListener('keydown', keyDown)
-    }
-  }, [open])
-  return <uiPrimitives.Menu open={open} anchor={renderAnchor(() => setOpen(value => !value), triggerRef, open)}
-    items={options.map(option => ({ id: option.value, label: <span className="cm-context-menu-option">
-      <span className="cm-context-menu-primary">{option.label}</span>
-    </span> }))}
-    selectedId={selectedId} onSelect={value => { if (disabled) { setOpen(false); return }; restoreFocus.current = true; setOpen(false); onSelect(value) }}
-    onClose={() => { if (!outsidePointer.current) restoreFocus.current = true; setOpen(false) }}
-    align="start" side="bottom" portal compact className={menuClass ?? 'cm-native-menu-root'}
-    getAnchorRect={() => (measureRef?.current ?? triggerRef.current)?.getBoundingClientRect() ?? null}/>
-}
-function ContextHelp({ label, hint }: { label: string; hint: string }) {
-  return <Tooltip label={hint} side="bottom"><span className="cm-native-help" tabIndex={0} role="note" aria-label={`${label}: ${hint}`}>?</span></Tooltip>
-}
-function ContextValueField({ id, label, hint, text, disabled, invalid, overridden, overriddenLabel, resetLabel, invalidLabel, numeric, multiline, choiceMenu, onEdit, onReset }: ContextValueFieldProps) {
-  const inputWrapRef = useRef<HTMLDivElement>(null)
-  return <div className="cm-native-value">
-    <div className="cm-native-copy">
-      <label htmlFor={id} className="cm-label">{label}</label><ContextHelp label={label} hint={hint}/>
-      {overridden && <Button type="button" className="cm-field-reset" size="sm" variant="ghost" disabled={disabled}
-        aria-label={`${label} · ${overriddenLabel} · ${resetLabel}`} onClick={onReset}>{resetLabel}</Button>}
-    </div>
-    <div className="cm-native-value-control">
-      {multiline
-        ? <textarea id={id} value={text} disabled={disabled} aria-invalid={invalid || undefined} onChange={event => onEdit(event.currentTarget.value)}/>
-        : <div ref={choiceMenu ? inputWrapRef : undefined} className={`cm-native-input-wrap${choiceMenu ? ' cm-native-input-wrap--menu' : ''}`}>
-          <Input className="cm-native-input" id={id} type="text" inputMode={numeric ? 'decimal' : 'text'} value={text} disabled={disabled} aria-invalid={invalid || undefined} onChange={(event: ChangeEvent<HTMLInputElement>) => onEdit(event.currentTarget.value)}/>
-          {choiceMenu && <AnchoredOptions options={choiceMenu.options} selectedId={choiceMenu.selectedId} disabled={disabled} onSelect={choiceMenu.onSelect} menuClass="cm-native-input-menu-root" measureRef={inputWrapRef}
-            renderAnchor={(toggle, triggerRef, open) => <button type="button" className="cm-native-input-menu" aria-label={choiceMenu.triggerLabel} aria-haspopup="menu" aria-expanded={open} disabled={disabled} ref={triggerRef} onClick={toggle}><span aria-hidden="true"/></button>}/>}
-        </div>}
-    </div>
-    {invalid && <p className="cm-error" role="alert">{invalidLabel}</p>}
+  return <div role="radiogroup" className="cm-segments" id={id} aria-label={label}
+    onKeyDown={event => {
+      if (disabled) return
+      const offset = ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 0
+      if (!offset) return
+      event.preventDefault()
+      const next = (options.findIndex(item => item.value === value) + offset + options.length) % options.length
+      onChange(options[next]!.value)
+      event.currentTarget.querySelectorAll('button')[next]?.focus()
+    }}>
+    {options.map(item => <button type="button" role="radio" key={item.value} aria-checked={item.value === value}
+      title={item.hint} disabled={disabled} tabIndex={item.value === value ? 0 : -1} onClick={() => onChange(item.value)}>{item.label}</button>)}
   </div>
 }
+
+function Choice(props: Parameters<typeof Segments>[0] & { hint?: string }) {
+  return <div className="cm-row"><Label label={props.label} hint={props.hint}/><Segments {...props}/></div>
+}
+
 function ContextSwitch({ label, checked, disabled, onChange }: HostSwitchProps) {
   if (HostSwitch) return <HostSwitch label={label} checked={checked} disabled={disabled} onChange={onChange}/>
   // Older compatible Hosts may not expose Switch yet; keep an accessible fallback.
@@ -376,30 +296,22 @@ function safeSaveReason(error: unknown, t: SettingsText) {
     .slice(0, 180)
   return reason || t('unknownSaveReason')
 }
-function ContextSelect({ id, label, hint, value, options, disabled, onChange }: { id: string; label: string; hint?: string; value: string; options: readonly ContextSelectOption[]; disabled: boolean; onChange: (value: string) => void }) {
-  const selected = options.find(option => option.value === value)
-  return <div className="cm-native-select-row"><div className="cm-native-copy"><label htmlFor={id} className="cm-label">{label}</label>{hint && <ContextHelp label={label} hint={hint}/>}</div>
-    <div className="cm-native-select"><AnchoredOptions options={options} selectedId={value} disabled={disabled} onSelect={onChange}
-      renderAnchor={(toggle, triggerRef, open) => <button type="button" className="cm-native-select-trigger" id={id} aria-label={`${label}: ${selected?.label ?? ''}`} aria-haspopup="menu" aria-expanded={open} disabled={disabled} ref={triggerRef} onClick={toggle}><span className="cm-native-choice-label">{selected?.label ?? ''}</span></button>}/></div>
-  </div>
-}
-function ContextDropdownField({ id, label, hint, displayValue, options, selectedId, disabled, onSelect }: {
-  id: string; label: string; hint: string; displayValue: string; options: readonly ContextSelectOption[]; selectedId: string
-  disabled: boolean; onSelect: (value: string) => void
-}) {
-  return <div className="cm-native-value">
-    <div className="cm-native-copy"><label htmlFor={id} className="cm-label">{label}</label><ContextHelp label={label} hint={hint}/></div>
-    <div className="cm-native-value-control"><div className="cm-native-select"><AnchoredOptions options={options} selectedId={selectedId} disabled={disabled} onSelect={onSelect}
-      renderAnchor={(toggle, triggerRef, open) => <button type="button" className="cm-native-select-trigger" id={id} aria-label={`${label}: ${displayValue}`} aria-haspopup="menu" aria-expanded={open} disabled={disabled} ref={triggerRef} onClick={toggle}><span className="cm-native-choice-label">{displayValue}</span></button>}/></div></div>
-  </div>
+// Stepping never coerces a typed draft. validatePolicy still owns validation on save.
+const steps: Partial<Record<NumericKey, [number, number, number]>> = {
+  triggerPercent: [50,95,1], targetPercent: [10,75,1], idleMinutes: [1,1440,1],
+  recentPercent: [0.1,50,0.5], summaryPercent: [0.1,10,0.1], earlyPercent: [0,5,0.1],
+  safetyPercent: [1,10,0.1], maxPasses: [1,2,1], toolResultsMaxChars: [2000,4000000,1000],
+  toolResultsMinSavings: [100,1000000,100], archiveReadBudget: [500,6000,500], archiveSearchLimit: [1,8,1],
+  timeoutMs: [1000,1800000,1000], summaryTotalMs: [10000,3600000,1000],
+  summaryFirstOutputMs: [5000,900000,1000], summaryStallMs: [5000,1800000,1000],
 }
 
 /** Context settings controls use the actual RC.2 UI primitives where available and scoped native controls for removed form atoms. */
-export function ContextSettings({ form, t = settingsText() }: { form: ConfigForm<Values>; t?: SettingsText }) {
+export function ContextSettings({ form, t = settingsText(), header, diagnostic }: { form: ConfigForm<Values>; t?: SettingsText; header?: ReactNode; diagnostic?: ReactNode }) {
   const accepted = useSyncExternalStore(callback => form.subscribe(callback), () => form.getSnapshot())
   const acceptedPolicy = accepted.value?.policy ?? defaults
   const [draft, setDraft] = useState(() => toDraft(acceptedPolicy))
-  const [customNumericKeys, setCustomNumericKeys] = useState<Set<NumericKey>>(() => new Set())
+  const [customTrigger, setCustomTrigger] = useState(false)
   const [revision, setRevision] = useState(accepted.revision)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -409,7 +321,7 @@ export function ContextSettings({ form, t = settingsText() }: { form: ConfigForm
   useStableScrollbarGutter(rootRef)
   useEffect(() => {
     if (!dirty && accepted.value) {
-      setDraft(toDraft(accepted.value.policy)); setRevision(accepted.revision)
+      setDraft(toDraft(accepted.value.policy)); setRevision(accepted.revision); setCustomTrigger(false)
     }
   }, [accepted, dirty])
   function edit(update: Partial<Draft>) { setDraft(p => ({ ...p, ...update })); setDirty(true); setFeedback(''); setFailed(false) }
@@ -434,93 +346,123 @@ export function ContextSettings({ form, t = settingsText() }: { form: ConfigForm
     setDirty(false); setFeedback(''); setFailed(false)
     const policy = accepted.value?.policy ?? defaults
     setDraft(toDraft(policy)); setRevision(accepted.revision)
-    setCustomNumericKeys(new Set())
+    setCustomTrigger(false)
   }
   function restoreDefaults() {
-    edit(toDraft(defaults)); setCustomNumericKeys(new Set())
+    edit(toDraft(defaults)); setCustomTrigger(false)
   }
   const numeric = (key: NumericKey, label: string, hint: string, unit = '', blocked = false) => {
-    const id = `context-manager-${key}`
+    const id = key === 'triggerPercent' ? 'context-manager-customTrigger' : `context-manager-${key}`
     const value = draft[key]
-    const display = (text: string) => unit === '%' ? `${text}%` : `${text} ${unit}`
-    const defaultsLabel = `${display(String(defaults[key]))} · ${t('recommendedValue')}`
-    const presetEntries = key === 'triggerPercent'
-      ? [{ value: '70', label: t('presetEarly') }, { value: '80', label: t('presetBalanced') }, { value: '85', label: t('presetLate') }]
-      : key === 'idleMinutes'
-        ? [5, 15, 30, 60, 120].map(minutes => ({ value: String(minutes), label: `${display(String(minutes))}${minutes === defaults.idleMinutes ? ` · ${t('recommendedValue')}` : ''}` }))
-        : [{ value: String(defaults[key]), label: defaultsLabel }]
-    const presetMap = new Map(presetEntries.map(option => [option.value, option]))
-    if (!presetMap.has(value)) presetMap.set(value, { value, label: `${t('currentValue')} · ${display(value)}` })
-    const options: ContextSelectOption[] = [...presetMap.values(), { value: '@custom', label: `${t('customValue')}…` }]
-    const inputLabel = unit ? `${label} (${unit})` : label
-    const onChoice = (choice: string) => {
-      if (choice === '@custom') {
-        setCustomNumericKeys(current => new Set(current).add(key))
-        return
-      }
-      setCustomNumericKeys(current => { const next = new Set(current); next.delete(key); return next })
-      if (choice !== value) edit({ [key]: choice })
+    const [min, max, step] = steps[key]!
+    const number = policy[key]
+    const invalidValue = !Number.isFinite(number) || number < min || number > max || (unit !== '%' && !Number.isInteger(number))
+    const change = (next: string) => edit({ [key]: next })
+    const move = (direction: number) => {
+      const next = Number.isFinite(number) ? number + direction * step : defaults[key]
+      change(String(Math.min(max, Math.max(min, Number(next.toFixed(8))))))
     }
-    if (customNumericKeys.has(key)) return <ContextValueField key={key} id={id} label={inputLabel} hint={hint} numeric text={value}
-      disabled={disabled || blocked} invalid={!Number.isFinite(policy[key])} overridden={false} overriddenLabel={t('customValue')} resetLabel={t('resetValue')} invalidLabel={t('invalidNumber')}
-      choiceMenu={{ options, selectedId: '@custom', onSelect: onChoice, triggerLabel: `${inputLabel} · ${t('openOptions')}` }}
-      onEdit={text => edit({ [key]: text })} onReset={() => {}}/>
-    return <ContextDropdownField key={key} id={id} label={label} hint={hint} displayValue={display(value)} options={options}
-      selectedId={value} disabled={disabled || blocked} onSelect={onChoice}/>
-  }
-  const toggle = (key: 'enabled' | 'idleEnabled' | 'formatRepairEnabled' | 'absoluteEnabled' | 'prefixDiagnosticsEnabled', label: string, hint: string, blocked = false, note?: string) =>
-    <div className="cm-native-toggle">
-      <div>
-        <div className="cm-native-copy"><span className="cm-label">{label}</span><ContextHelp label={label} hint={hint}/></div>
-        {note && <p className="cm-native-cost-note" role="note">{note}</p>}
+    const name = unit ? label + ' (' + unit + ')' : label
+    const field = <div className="cm-row cm-native-value" key={key}>
+      <div className="cm-copy">
+        <label htmlFor={id} className="cm-label">{label}</label>
+        <span className="cm-note" id={id+'-help'}>{hint}</span>
+        {key !== 'idleMinutes' && value !== String(defaults[key]) && <button className="cm-reset" type="button" disabled={disabled || blocked}
+          onClick={() => change(String(defaults[key]))}>{t('resetValue')} · {defaults[key]} {unit}</button>}
       </div>
+      <div className="cm-step cm-native-input-wrap">
+        <button type="button" aria-label={t('decrease')+' '+label} disabled={disabled || blocked || number <= min} onClick={() => move(-1)}>−</button>
+        <span><input type="text" inputMode={unit === '%' ? 'decimal' : 'numeric'} id={id} value={value}
+          style={{width: Math.max(1, value.length) + 'ch'}} aria-label={name} aria-describedby={id+'-help'}
+          aria-invalid={invalidValue || undefined} disabled={disabled || blocked}
+          onKeyDown={event => {
+            if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+              event.preventDefault(); move(event.key === 'ArrowUp' ? 1 : -1)
+            }
+          }} onChange={event => change(event.currentTarget.value)}/><small>{unit}</small></span>
+        <button type="button" aria-label={t('increase')+' '+label} disabled={disabled || blocked || number >= max} onClick={() => move(1)}>+</button>
+      </div>
+    </div>
+    if (key === 'idleMinutes') return <>
+      {field}
+      <div className="cm-row cm-presets"><span className="cm-note">{t('minuteChoices')}</span>
+        <div className="cm-chips">{[5,15,30,60,120].map(n => <button key={n} type="button" disabled={disabled || blocked}
+          aria-pressed={number === n} aria-label={n+' '+unit} onClick={() => change(String(n))}>{n}</button>)}</div>
+      </div>
+    </>
+    return field
+  }
+  const toggle = (key: 'enabled' | 'idleEnabled' | 'formatRepairEnabled' | 'prefixDiagnosticsEnabled', label: string, hint: string, blocked = false, note?: string) =>
+    <div className="cm-row">
+      <div><Label label={label} hint={hint}/>{note && <p className="cm-note cm-cost" role="note">{note}</p>}</div>
       <ContextSwitch label={label} checked={draft[key]} disabled={disabled || blocked} onChange={value => edit({ [key]: value })}/>
     </div>
+  const showCustom = customTrigger || !['70','80','85'].includes(draft.triggerPercent)
   const automatic = policy.historyMode === 'automatic'
   return <section ref={rootRef} aria-label="上下文压缩设置" className="dsh-context-settings">
-    <style data-plugin={STYLE_OWNER} data-plugin-css={`${STYLE_OWNER}/settings`}>{css}</style>
+    <style data-plugin={STYLE_OWNER} data-plugin-css={`${STYLE_OWNER}/settings`}>{controls + css}</style>
     <div className="cm-settings-form" aria-busy={saving}>
-      {accepted.status !== 'ready' && <p className="cm-hint" role="status">{t('waitingSettings')}</p>}
-      {accepted.status === 'ready' && !accepted.writable && <p className="cm-hint" role="status">{t('readonlySettings')}</p>}
-      <fieldset disabled={disabled} className="cm-native-fields">
-        <section className="cm-native-group">
-          <h3>{t('compressionGroup')}</h3>
+      <Pages backLabel={t('back')}>
+        {header}
+        {accepted.status !== 'ready' && <p className="cm-note" role="status">{t('waitingSettings')}</p>}
+        {accepted.status === 'ready' && !accepted.writable && <p className="cm-note" role="status">{t('readonlySettings')}</p>}
+        <fieldset className="cm-fields">
+        <section className="cm-group">
+          <h3>{t('compressionGroup')}</h3><div className="cm-group-body">
           {toggle('enabled', t('autoLabel'), t('autoHint'))}
-          {numeric('triggerPercent', t('thresholdLabel'), t('thresholdHint'), '%')}
-          <ContextSelect id="context-manager-historyMode" label={t('historyGroup')} hint={automatic ? t('historyAutomaticHint') : t('historyCustomHint')}
+          <Choice id="context-manager-triggerPercent" label={t('thresholdLabel')} hint={t('thresholdHint')}
+            disabled={disabled} value={showCustom ? 'custom' : draft.triggerPercent}
+            options={[{value:'70', label:'70%',hint:t('presetEarly')},{value:'80',label:'80%',hint:t('presetBalanced')},
+              {value:'85',label:'85%',hint:t('presetLate')},{value:'custom',label:t('customValue')}]}
+            onChange={value => { setCustomTrigger(value === 'custom'); if (value !== 'custom' && value !== draft.triggerPercent) edit({triggerPercent:value}) }}/>
+          {showCustom && numeric('triggerPercent', t('customThreshold'), t('capacityPercentHint'), '%')}
+          <Choice id="context-manager-historyMode" label={t('historyGroup')} hint={automatic ? t('historyAutomaticHint') : t('historyCustomHint')}
             value={draft.historyMode} disabled={disabled || !draft.enabled} onChange={value => edit({ historyMode: value as Policy['historyMode'] })}
             options={[{ value: 'automatic', label: t('historyAutomatic') }, { value: 'custom', label: t('historyCustom') }]}/>
           {!automatic && numeric('targetPercent', t('targetLabel'), t('targetHint'), '%', !draft.enabled)}
-          {draft.capacityMode !== 'percent' && <div className="cm-native-legacy" role="status"><span>{t('legacyConfigNote')}</span><Button size="sm" disabled={disabled} onClick={() => edit({ capacityMode: 'percent' })}>{t('switchPercent')}</Button><p className="cm-hint">{t('capacitySavedNote')}</p></div>}
-          <ContextSelect id="context-manager-toolResultsMode" label={t('toolGroup')} hint={t('toolResultsHint')} value={draft.toolResultsMode}
+          {draft.capacityMode !== 'percent' && <div className="cm-native-legacy" role="status"><span>{t('legacyConfigNote')}</span><Button size="sm" disabled={disabled} onClick={() => edit({ capacityMode: 'percent' })}>{t('switchPercent')}</Button><p className="cm-note">{t('capacitySavedNote')}</p></div>}
+          <Choice id="context-manager-toolResultsMode" label={t('toolGroup')} hint={t('toolResultsHint')} value={draft.toolResultsMode}
             disabled={disabled || !draft.enabled} onChange={value => edit({ toolResultsMode: value as Policy['toolResultsMode'] })}
             options={[{ value: 'off', label: t('toolOff') }, { value: 'observe', label: t('toolObserve') }, { value: 'reduce', label: t('toolReduce') }]}/>
+          </div>
         </section>
-        <section className="cm-native-group">
-          <h3>{t('idleGroup')}</h3>
+        <section className="cm-group">
+          <h3>{t('idleGroup')}</h3><div className="cm-group-body">
           {toggle('idleEnabled', t('idleLabel'), t('idleHint'), !draft.enabled, draft.idleEnabled ? t('idleCostNote') : undefined)}
           {numeric('idleMinutes', t('idleMinutesLabel'), t('idleMinutesHint'), t('unitMinutes'), !draft.enabled || !draft.idleEnabled)}
+          </div>
         </section>
-        <details className="cm-native-advanced"><summary>{t('advanced')}</summary>
+        <section className="cm-group">
+          <h3>{t('more')}</h3><div className="cm-group-body">
+          <Drill buttonClass="cm-native-advanced" title={t('advanced')}>
+          <section className="cm-group"><h3>{t('budgetGroup')}</h3><div className="cm-group-body">
           {toggle('prefixDiagnosticsEnabled', t('prefixLabel'), t('prefixHint'), !draft.enabled)}
           {draft.capacityMode === 'percent' && numeric('recentPercent', t('recentPercentLabel'), t('recentPercentHint'), '%', !draft.enabled)}
-          <ContextValueField id="context-manager-summaryInstructions" label={t('summaryInstructionsLabel')} hint={t('summaryInstructionsHint')}
-            text={draft.summaryInstructions} disabled={disabled} invalid={draft.summaryInstructions.length > 2000} multiline
-            overridden={!!draft.summaryInstructions} overriddenLabel={t('customValue')} resetLabel={t('clear')} invalidLabel={t('instructionsTooLong')}
-            onEdit={summaryInstructions => edit({ summaryInstructions })} onReset={() => edit({ summaryInstructions: '' })}/>
+          <div className="cm-row cm-instructions">
+            <div><label className="cm-label" htmlFor="context-manager-summaryInstructions">{t('summaryInstructionsLabel')}</label>
+            <span className="cm-note">{t('summaryInstructionsHint')}</span></div>
+            {draft.summaryInstructions && <Button size="sm" disabled={disabled} onClick={() => edit({summaryInstructions:''})}>{t('clear')}</Button>}
+            <textarea id="context-manager-summaryInstructions" value={draft.summaryInstructions} rows={3} disabled={disabled}
+              aria-invalid={draft.summaryInstructions.length > 2000 || undefined}
+              onChange={event => edit({summaryInstructions:event.currentTarget.value})}/>
+          </div>
           {numeric('toolResultsMaxChars', t('toolResultsMaxCharsLabel'), t('toolResultsMaxCharsHint'), t('unitCharacters'), !draft.enabled || draft.toolResultsMode === 'off')}
           {numeric('toolResultsMinSavings', t('toolResultsMinSavingsLabel'), t('toolResultsMinSavingsHint'), t('unitCharacters'), !draft.enabled || draft.toolResultsMode === 'off')}
           {numeric('archiveReadBudget', t('archiveReadBudgetLabel'), t('archiveReadBudgetHint'), t('unitCharacters'), !draft.enabled)}
           {numeric('archiveSearchLimit', t('archiveSearchLimitLabel'), t('archiveSearchLimitHint'), t('unitItems'), !draft.enabled)}
+          </div></section>
+          <section className="cm-group"><h3>{t('summaryGroup')}</h3><div className="cm-group-body">
           {numeric('earlyPercent', t('earlyPercentLabel'), t('earlyPercentHint'), '%')}
           {numeric('safetyPercent', t('safetyPercentLabel'), t('safetyPercentHint'), '%')}
           {draft.capacityMode === 'percent' && numeric('summaryPercent', t('summaryPercentLabel'), t('summaryPercentHint'), '%')}
           {numeric('maxPasses', t('maxPassesLabel'), t('maxPassesHint'), t('unitCount'))}
-          <ContextSelect id="context-manager-checkpointFormat" label={t('checkpointFormatLabel')} hint={t('checkpointHint')} value={draft.checkpointFormat} disabled={disabled}
+          <Choice id="context-manager-checkpointFormat" label={t('checkpointFormatLabel')} hint={t('checkpointHint')} value={draft.checkpointFormat} disabled={disabled}
             onChange={value => edit({ checkpointFormat: value as Policy['checkpointFormat'] })}
             options={[{ value: 'json', label: t('checkpointJson') }, { value: 'sections', label: t('checkpointSections') }]}/>
           {toggle('formatRepairEnabled', t('formatRepairLabel'), t('formatRepairHint'), !draft.enabled)}
-          <ContextSelect id="context-manager-summaryTimeoutMode" label={t('timeoutModeLabel')} hint={t('timeoutSaveNote')} value={draft.summaryTimeoutMode} disabled={disabled}
+          </div></section>
+          <section className="cm-group"><h3>{t('timeGroup')}</h3><div className="cm-group-body">
+          <Choice id="context-manager-summaryTimeoutMode" label={t('timeoutModeLabel')} hint={t('timeoutSaveNote')} value={draft.summaryTimeoutMode} disabled={disabled}
             onChange={value => edit({ summaryTimeoutMode: value as Policy['summaryTimeoutMode'] })}
             options={[{ value: 'fixed', label: t('timeoutFixed') }, { value: 'adaptive', label: t('timeoutAdaptive') }]}/>
           {numeric('timeoutMs', t('timeoutMsLabel'), t('timeoutMsHint'), t('unitMilliseconds'), draft.summaryTimeoutMode !== 'fixed')}
@@ -530,11 +472,20 @@ export function ContextSettings({ form, t = settingsText() }: { form: ConfigForm
             {numeric('summaryStallMs', t('summaryStallMsLabel'), t('summaryStallMsHint'), t('unitMilliseconds'))}
           </>}
 
-        </details>
-        {invalid && <p role="alert" className="cm-error">{invalid.replace('triggerPercent', t('thresholdLabel'))}</p>}
-      </fieldset>
-      {feedback && <p role={failed ? 'alert' : 'status'} className={failed ? 'cm-error cm-feedback' : 'cm-hint cm-feedback'}>{feedback}</p>}
+          </div></section>
+          </Drill>
+          {diagnostic}
+          </div>
+        </section>
+        </fieldset>
+      </Pages>
+      {invalid && <p role="alert" className="cm-error">{invalid.replace(/^[a-zA-Z]+/, key => {
+        const label = key === 'triggerPercent' ? 'thresholdLabel' : key+'Label'
+        return label in settingsZh ? t(label as SettingsLocaleKey) : t('invalidNumber')
+      })}</p>}
+      {feedback && <p role={failed ? 'alert' : 'status'} className={failed ? 'cm-error cm-feedback' : 'cm-note cm-feedback'}>{feedback}</p>}
       <div className="cm-native-save">
+        <span className="cm-note">{dirty ? t('dirty') : t('synced')}</span>
         <Button size="sm" disabled={!dirty || disabled} onClick={reload}>{t('cancelChanges')}</Button>
         <Button size="sm" disabled={disabled} onClick={restoreDefaults}>{t('restoreDefaults')}</Button>
         <Button type="button" size="sm" variant="primary" disabled={disabled || !dirty || !!invalid} onClick={() => { void save() }}>{saving ? t('saving') : t('save')}</Button>

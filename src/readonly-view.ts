@@ -10,7 +10,11 @@ export function useReadonlyView(target: string) {
   useLayoutEffect(() => {
     const content = ref.current?.closest('[data-conversation-content]')
     if (content?.getAttribute('data-conversation-session') !== target) return
-    const seat = content.querySelector<HTMLElement>(':scope > [data-conversation-scroll] > [data-composer-seat]')
+    // The desktop hero slot may wrap the scroll body in several layers.
+    // Only touch the seat sharing this view's actual scroll body and session.
+    const scroll = ref.current?.closest<HTMLElement>('[data-conversation-scroll]')
+    if (!scroll || scroll.closest('[data-conversation-content]') !== content) return
+    const seat = scroll.querySelector<HTMLElement>(':scope > [data-composer-seat]')
     if (!seat) return
     const display = seat.style.getPropertyValue('display')
     const priority = seat.style.getPropertyPriority('display')
@@ -19,6 +23,7 @@ export function useReadonlyView(target: string) {
     seat.style.setProperty('display', 'none', 'important')
     seat.setAttribute('hidden', '')
     seat.setAttribute('inert', '')
+    scroll.scrollTop = 0
     return () => {
       if (seat.style.getPropertyValue('display') === 'none' && seat.style.getPropertyPriority('display') === 'important') {
         if (display) seat.style.setProperty('display', display, priority)

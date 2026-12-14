@@ -21,6 +21,7 @@ const expected = ['COMPATIBILITY.json', 'LICENSE', 'README.md', ...(manifest.fil
     ...['docs/images/context-compaction-overview.png', 'docs/images/context-summary-details.png'].filter(file => members.includes(`package/${file}`))] : []),
   'lib/archive.js', 'lib/chart-data.js', 'lib/client.js', 'lib/compatibility.js', 'lib/compaction-cycles.js', 'lib/diagnostics.js', 'lib/efficiency.js', 'lib/engine.js',
   'lib/history-tools.js', 'lib/index.js', 'lib/policy.js', 'lib/reducer.js', 'lib/tool-results.js', 'lib/working-set.js', 'package.json',
+  ...(compatibility.workingSetWasmAbi === 1 ? ['lib/working-set.wasm'] : []),
   ...(inspector ? ['lib/inspector.js', 'lib/inspector-fold.js', 'lib/typert.js'] : [])].map(p => `package/${p}`).sort()
 assert.deepEqual(members, expected, 'Package must not contain another plugin, verification fixtures, or local profiles')
 assert.equal(manifest.name, '@missher/dsh-context-manager')
@@ -60,7 +61,12 @@ assert.deepEqual(targetIds, [])
 assert.deepEqual(insertedIds, ['context-manager', ...(inspector ? ['context-manager-inspector'] : [])])
 assert.doesNotMatch(overlayText, /compactionProvider|compaction-basic|preset-standard|preset-ptc|preset-cordis/u)
 assert.ok(!/dsh-session-bridge|dsh-sbc-|session-bridge/.test(overlayText))
-for (const member of members.filter(p => p.startsWith('package/lib/'))) {
+if (compatibility.workingSetWasmAbi === 1) {
+  const binary = execFileSync('tar', ['-xOf', archive, 'package/lib/working-set.wasm'])
+  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(binary))
+  assert.equal(exports.working_abi_version(), 1, 'Unsupported working-set WASM ABI')
+}
+for (const member of members.filter(p => p.startsWith('package/lib/') && p.endsWith('.js'))) {
   assert.ok(!/dsh-session-bridge|dsh-sbc-|session-bridge/.test(read(member.slice('package/'.length))),
     `Foreign plugin reference in ${member}`)
 }

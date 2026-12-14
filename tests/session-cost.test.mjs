@@ -135,8 +135,8 @@ test('partial, completely missing and unknown route or time usage never become a
   assert.ok(unsupported.issues.includes('unknown-route'))
 
   const future = estimateSessionCost(attribution([
-    header(0, Date.parse('2027-01-04T01:00:00Z')),
-    message(1, Date.parse('2027-01-04T01:00:00Z'), 1, 1, { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
+    header(0, Date.parse('2028-01-04T01:00:00Z')),
+    message(1, Date.parse('2028-01-04T01:00:00Z'), 1, 1, { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
       { provider: 'deepseek-official', model: 'deepseek-flash' }),
   ]))
   assert.equal(future.total, null)
@@ -192,4 +192,77 @@ test('session usage remote schema is strict and registers the supported status',
     peak: null, offpeak: null, total: null, partial: true, issues: ['missing-usage'] }
   assert.equal(sessionUsageReadoutSchema().parse(limited).status, 'analysis-limit')
   assert.ok(TYPERT_REMOTE.descriptors.some(item => item.service === 'contextInspector' && item.method === 'sessionUsage'))
+})
+
+const flash = { provider: 'deepseek-account', model: 'deepseek-flash' }
+const used = { inputTokens: 10_000, cacheReadTokens: 90_000, cacheWriteTokens: 0, outputTokens: 2000 }
+const compact = (id, time = peak, usage = used) => ({ type: 'compaction/summary', seq: 2, time, data: {
+  compactionId: id, llmStreamCall: true, ...flash, usage } })
+const ledger = { source: 'summary-ledger', input: 100000, output: 2000, cacheRead: 90000, cacheWrite: 0, attempts: 1, unknownAttempts: 0 }
+
+test('price each confirmed summary once, separately from ordinary tokens and the inclusive ledger', () => {
+  const events = [message(0, offpeak, 1, 1, used, flash), compact('a'), compact('a')]
+  const result = estimateSessionCost(attribution(events, { summary: ledger }))
+  assert.equal(result.requestTokens, 102000)
+  assert.equal(result.summary.tokens, 102000)
+  assert.equal(result.summary.cost, 0.0396)
+  assert.equal(result.peak, 0.0396)
+  assert.equal(result.offpeak, 0.0198)
+  assert.ok(Math.abs(result.total - 0.0594) < 1e-10)
+  assert.equal(result.partial, false)
+  const alone = estimateSessionCost(attribution([compact('a')]))
+  assert.equal(alone.summary.tokens, 102000)
+  assert.equal(alone.total, 0.0396)
+  assert.equal(alone.hasRecords, true)
+  const missing = estimateSessionCost(attribution(events, { summary: { ...ledger, attempts: 2, unknownAttempts: 1 } }))
+  assert.equal(missing.summary.cost, 0.0396)
+  assert.ok(missing.issues.includes('summary-unpriced'))
+})
+
+test('only recorded LLM summaries count and maintenance settlements cannot double bill', () => {
+  const events = [{ type: 'compaction/start', seq: 0, time: peak, data: { turn: 1, compactionId: 'a' } },
+    message(1, peak, 1, 1, used, flash), compact('a'), { type: 'compaction/end', seq: 3, time: peak, data: { compactionId: 'a' } }]
+  const result = estimateSessionCost(attribution(events, { summary: ledger }))
+  assert.equal(result.total, 0.0396)
+  assert.ok(result.issues.includes('maintenance-overlap'))
+  const nonLlm = compact('local'); delete nonLlm.data.llmStreamCall
+  assert.equal(estimateSessionCost(attribution([nonLlm])).total, null)
+  const unknown = compact('custom'); unknown.data.provider = 'other'
+  const partial = estimateSessionCost(attribution([unknown, compact('b', offpeak)]))
+  assert.equal(partial.total, 0.0198)
+  assert.ok(partial.issues.includes('summary-unpriced'))
+  const noUsage = estimateSessionCost(attribution([compact('c', peak, {})]))
+  assert.equal(noUsage.total, null)
+  assert.equal(noUsage.partial, true)
+})
+
+test('crossing requests use the first recorded response, keep settlement time and agree with request details', () => {
+  const t = Date.parse('2026-12-11T14:00:00+08:00')
+  const e = message(1, t + 1000, 1, 1, used, flash)
+  e.data.stream = [{type:'chunk', time:t-3000, chunk:{type:'text'}}]
+  const a = attribution([e])
+  const result = estimateSessionCost(a)
+  assert.equal(result.total, 0.0198)
+  assert.equal(result.crossedPeriod, true)
+  assert.equal(a.requests[0].time, t+1000)
+  assert.equal(estimateRequestReferenceCost(a.requests[0]).total, result.total)
+  e.data.stream = [{ type: 'text-chunks', time0: t - 1000, dt: [0], texts: ['ok'] }]
+  assert.equal(estimateSessionCost(attribution([e])).total, 0.0198)
+  const external = { ...e, data: { ...e.data, message: { source: { provider: 'external', model: flash.model } } } }
+  assert.equal(estimateSessionCost(attribution([external])).crossedPeriod, undefined, 'unpriced routes cannot trigger a crossing note')
+  e.data.stream = [{type:'chunk', time:t+6000, chunk:{type:'text'}}]
+  assert.equal(estimateSessionCost(attribution([e])).total, 0.0396)
+  const compacted = estimateSessionCost(attribution([{type:'compaction/start',time:t-1500,data:{turn:null,compactionId:'ac'}},compact('ac',t+1000)]))
+  assert.equal(compacted.total, 0.0198)
+  assert.equal(compacted.crossedPeriod,true)
+})
+
+test('never backdate the verified tariff or let an older unknown price contaminate a newer group', () => {
+  const since = Date.parse('2026-09-10T12:00:00+08:00')
+  const old = message(1, since-3600000*4,1,1,used,flash)
+  const result = estimateSessionCost(attribution([old,message(2,since,2,1,used,flash)]))
+  assert.equal(result.total,0.0198)
+  assert.ok(result.issues.includes('unknown-price'))
+  assert.equal(estimateRequestReferenceCost(attribution([old]).requests[0]).total,null)
+  assert.equal(estimateSessionCost(attribution([message(0,Date.parse('2027-01-04T09:00:00+08:00'),1,1,used,flash)])).total,0.0396)
 })

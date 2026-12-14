@@ -6,33 +6,47 @@ import { Context } from '@deepseek-ai/cordis'
 import { BasicCompactionEngine, type BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { CONTEXT_BASIC_IDLE_SIDECAR } from './compatibility.ts'
 import { ManualCompactionError, toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction'
-import { BlockAssembler, isAgentLoopRequest, LlmError, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, Message, ToolSchema, ContentBlock, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, isAgentLoopRequest, LlmError, createUserMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, Message, ContentBlock, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import type { SessionSeq } from '@deepseek-ai/dsh-session'
 import type {} from './index.ts'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { budget, deadlineLimits, type Policy } from './policy.ts'
 import { DeadlineError, SummaryDeadline, chunkProgresses } from './summary-deadline.ts'
 import { IdleCompactor, IdleSkipped, withAbort } from './idle.ts'
+import { idleDecision, nearAdmission, type IdleDecision } from './idle-strategy.ts'
 import type { SummaryTrigger } from './summary-ledger.ts'
 import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
-import { CHECKPOINT_FORMAT, CHECKPOINT_FORMAT_SECTIONS, CheckpointFormatError, expectedRepair, formatCheckpoint, formatCheckpointValue } from './checkpoint.ts'
+import { CHECKPOINT_FORMAT, CHECKPOINT_FORMAT_SECTIONS, CheckpointFormatError, expectedRepair, parseCheckpoint, formatCheckpointValue, type CheckpointValue } from './checkpoint.ts'
+import { continuityFacts, hasUserCorrection, retainEvidence } from './continuity.ts'
+import { summaryMessages } from './summary-tools.ts'
 import { OperationStateError, routeHashOf, type OperationPhase } from './summary-operations.ts'
 
 /** A terminal phase; a settled call is never left `recorded`. */
 type SettledPhase = Exclude<OperationPhase, 'recorded'>
-import { prepareContextInput, compactContextRegion } from './transaction.ts'
-import { checkpointOutputBudget, continuationHeadroom, planWorkingSet, selectableWorkingSpans, validateWorkingCandidate, type WorkingNode, type WorkingPlan } from './working-set.ts'
+import { prepareContextInput, compactContextRegion, checkpointContent, type SummaryInput } from './transaction.ts'
+import { checkpointOutputBudget, continuationHeadroom, planWorkingSet, preferIncremental, selectableWorkingSpans, validateWorkingCandidate, type WorkingNode, type WorkingPlan } from './working-set.ts'
 import { CONTEXT_MANAGER_VERSION } from './version.ts'
 
 export const REBUILD = 'CONTEXT_MANAGER_REBUILD_REQUIRED'
 export const BLOCKED = 'CONTEXT_MANAGER_BLOCKED'
 type RequestBudget = ReturnType<typeof budget>
+const minimumNewTokens = (hard: number) => Math.max(1024, Math.floor(hard * 0.05))
 const transportKey = Symbol.for('@missher/context-manager/unfinished-transports/v1')
 const transportGlobals = globalThis as unknown as Record<symbol, Map<string, Set<object>>>
 const rootScopeKey=Symbol.for('@missher/context-manager/transport-root-scope/v1')
+// 0.3 reserves the constructor for built-in codes. Preserve all provider
+// facts when forwarding failures and keep local gates distinct from overflow.
+function requestFailure(failure: LlmError['failure']): LlmError {
+  if ('fromFailure' in LlmError && typeof LlmError.fromFailure === 'function') return LlmError.fromFailure(failure)
+  const LegacyError = LlmError as new (message: string, code: string, options: LlmError['failure']) => LlmError
+  return new LegacyError(failure.message, failure.code, failure)
+}
+function blockedRequest(message: string) { return requestFailure({ code: BLOCKED, message }) }
+
 const rootScopes=(globalThis as unknown as Record<symbol,WeakMap<object,string>>)[rootScopeKey]??=new WeakMap<object,string>()
 const unfinishedTransports = transportGlobals[transportKey] ??= new Map<string, Set<object>>()
 class EmergencyPrepared extends Error { constructor() { super('人工急救预检完成，未调用模型；请确认可能额外收费后执行'); this.name='EmergencyPrepared' } }
@@ -41,6 +55,7 @@ class SummaryInterruption extends Error {
   constructor(readonly kind: SummaryInterruptionKind, message: string) { super(message); this.name = 'SummaryInterruption' }
 }
 interface Admission {
+  route?: RequestRoute
   turn: number; step: number; passes: number; policy: Readonly<Policy>; budget: RequestBudget
   /** Actual pressure measured before this admission. */
   pressure: number
@@ -81,9 +96,6 @@ export function requestBoundContextWindow(session: RequestContextSession, route:
     return fallback
   }
 }
-// RC.2 declares this on BasicCompactionEngine's protected hook but does not
-// export the source-only SummarizationInput type from its published package.
-type SummaryInput = { readonly tools?: readonly ToolSchema[]; readonly messages: readonly Message[] }
 import type { CompactCapacity, CompactPhase } from './idle-types.ts'
 /** Read-only planning facts for the inspector; never used to admit work. */
 export type PlanDiagnostic = CompactCapacity
@@ -186,6 +198,16 @@ export class ContextEngine extends BasicCompactionEngine {
   /** Read-only startup guard evidence for diagnostics; does not relax the guard. */
   startupReadiness(): ReturnType<typeof startupProof> { return { ...this.startupReady } }
   private hasQueuedInput(agent: Agent): boolean { return agent.inbox.nextTurn.length + agent.inbox.nextStep.length > 0 }
+  private canHandoff(agent: Agent): boolean {
+    return (agent as Agent & { supportsRequestErrorHandoff?: boolean }).supportsRequestErrorHandoff === true
+  }
+  // Inbox splices do not change the active model surface. Without native handoff
+  // keep the undispatched step alive: AgentLoop alone claims the next step/turn.
+  // Maintenance must still yield to incoming work.
+  private queueInterruptsSummary(agent: Agent): boolean {
+    return this.hasQueuedInput(agent) && (this.summaryTriggers.get(agent) !== 'pressure' || this.canHandoff(agent))
+  }
+
   async prepareEmergency(agent: Agent, signal: AbortSignal): Promise<EmergencyPlan> {
     this.assertTransportIdle(agent)
     if(this.emergencyIntent.has(agent)) throw new Error('人工急救操作已在进行')
@@ -227,7 +249,10 @@ export class ContextEngine extends BasicCompactionEngine {
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
     super(ctx, { ...config, auto: false })
     this.basicIdleSidecar = (ctx as unknown as Record<symbol, unknown>)[CONTEXT_BASIC_IDLE_SIDECAR] === true
-    this.fallbackTransportScope=rootScopes.get(ctx.root)??randomUUID();rootScopes.set(ctx.root,this.fallbackTransportScope)
+    const root = 'root' in Context && typeof Context.root === 'symbol'
+      ? (ctx as unknown as Record<symbol, Context>)[Context.root] : (ctx as Context & { root: Context }).root
+    this.fallbackTransportScope = rootScopes.get(root) ?? randomUUID()
+    rootScopes.set(root, this.fallbackTransportScope)
     this.startupReady=startupProof(import.meta.url,ctx.get('profileContext'))
     const engine = this
     const idle = new IdleCompactor(ctx, agent => engine.owns(agent)
@@ -237,7 +262,7 @@ export class ContextEngine extends BasicCompactionEngine {
       engine.idlePruned.set(agent, pruned)
       try { return engine.compactNow(agent, signal).finally(() => { engine.idlePreflights.delete(agent); engine.idlePruned.delete(agent); engine.outerDeadlines.delete(agent) }) }
       catch (error) { engine.idlePreflights.delete(agent); engine.idlePruned.delete(agent); engine.outerDeadlines.delete(agent); throw error }
-    })
+    }, (agent, measure, window, output) => engine.previewIdle(agent, measure, window, output))
     let draining: Promise<void> | undefined
     const drain = () => draining ??= (async () => {
       engine.lifetime.abort(new SummaryInterruption('plugin-unloaded', '上下文插件正在停用'))
@@ -257,9 +282,10 @@ export class ContextEngine extends BasicCompactionEngine {
       if (status === 'idle') engine.admissions.delete(agent)
     })
     ctx.on('agent/inbox/inserted', ({ agent }) => {
+      if (!engine.queueInterruptsSummary(agent)) return
       ctx.contextManager.reportStop(String(agent.id))
       const abort = engine.summaryAborts.get(agent)
-      if (abort && !abort.signal.aborted && (agent.inbox.nextTurn.length + agent.inbox.nextStep.length) > 0) {
+      if (abort && !abort.signal.aborted) {
         const reason = new SummaryInterruption('queued-input', '新队列输入已到达，旧摘要停止；队列内容仍保留')
         engine.summaryInterruptions.set(agent, reason)
         abort.abort(reason)
@@ -293,7 +319,8 @@ export class ContextEngine extends BasicCompactionEngine {
         const window = requestBoundContextWindow(agent.session, options, model.context?.contextWindow)
         if (window === undefined) throw new Error('当前模型未提供上下文窗口，无法安全计算压缩阈值')
         const outputReserve = options.maxTokens ?? model.defaultMaxTokens
-        const limits = budget(policy, window, outputReserve ?? 0)
+        const limit = await ctx.get('contextBudget')?.forRequest(agent.id, options)
+        const limits = budget(policy, window, outputReserve ?? 0, limit)
         if (limits.hard <= 0) throw new Error(`最大输出预留与安全空间已占满 ${limits.window} Token 有效上下文；请降低最大输出设置或换用更大窗口的模型。任务原文保留，未调用摘要模型。`)
         const measurement = ctx.tokenMeter.measure(agent.session)
         const requestTokens = engine.requestTokens(options)
@@ -314,12 +341,13 @@ export class ContextEngine extends BasicCompactionEngine {
           if (growth > 0) growthSamples.push(growth)
           if (growthSamples.length > 4) growthSamples.splice(0, growthSamples.length - 4)
         }
-        engine.admissions.set(agent, { turn: step.data.turn, step: step.data.step, passes, policy, budget: limits,
+        engine.admissions.set(agent, { route: { provider: options.provider, model: options.model }, turn: step.data.turn, step: step.data.step, passes, policy, budget: limits,
           pressure, previousPressure, growthSamples, requestOverhead })
         ctx.contextManager.recordRequestBudget(agent.session, limits.window, limits.outputReserve)
         if ((policy.enabled && pressure >= limits.admission) || pressure >= limits.hard) {
           const canCompact = policy.enabled && passes < policy.maxPasses
-          const source = limits.admissionSource === 'absolute' ? '（绝对软预算）' : limits.admissionSource === 'hard' ? '（硬上限）' : ''
+          const source = limits.admissionSource === 'session' ? '（会话预算）'
+            : limits.admissionSource === 'absolute' ? '（绝对软预算）' : limits.admissionSource === 'hard' ? '（硬上限）' : ''
           gate = { code: canCompact ? REBUILD : BLOCKED,
             message: canCompact
               ? `先压缩上下文再继续：约 ${pressure} / ${limits.window} Token，检查阈值 ${limits.admission}${source}。`
@@ -346,11 +374,8 @@ export class ContextEngine extends BasicCompactionEngine {
       if (failure.code !== REBUILD) return next()
       const state = engine.admissions.get(agent)
       if (!state || !state.policy.enabled || signal.aborted || state.passes >= state.policy.maxPasses) return undefined
-      if (engine.hasQueuedInput(agent)) {
-        if ((agent as Agent & { supportsRequestErrorHandoff?: boolean }).supportsRequestErrorHandoff === true) {
-          return { kind: 'handoff' } as unknown as Awaited<ReturnType<typeof next>>
-        }
-        throw new LlmError('新队列输入已到达，摘要尚未开始；当前宿主缺少安全的请求交接能力，队列内容仍保留。', BLOCKED)
+      if (engine.hasQueuedInput(agent) && engine.canHandoff(agent)) {
+        return { kind: 'handoff' } as unknown as Awaited<ReturnType<typeof next>>
       }
       let measure = ctx.tokenMeter.measure(agent.session)
       if (engine.pruneOlderTools(agent, measure, state.budget.window)) {
@@ -367,7 +392,7 @@ export class ContextEngine extends BasicCompactionEngine {
       }
       const aggregateCheckpointBudget = engine.summaryCap(state.policy, state.budget.window)
       if (checkpointOutputBudget(aggregateCheckpointBudget, 1) < 256) {
-        throw new LlmError(`摘要预算仅 ${aggregateCheckpointBudget} Token，不足以容纳 256 Token 正文与 128 Token framing；未调用摘要模型，任务原文已保留。`, BLOCKED)
+        throw blockedRequest(`摘要预算仅 ${aggregateCheckpointBudget} Token，不足以容纳 256 Token 正文与 128 Token framing；未调用摘要模型，任务原文已保留。`)
       }
       const maxSegments = Math.min(2, state.policy.maxPasses)
       // First discover a viable span against the actual current checkpoint
@@ -375,12 +400,14 @@ export class ContextEngine extends BasicCompactionEngine {
       // own existing checkpoint; a guessed second segment must not reject A.
       const firstSelection = engine.select(agent, measure, state, false, aggregateCheckpointBudget, new Set(),
         aggregateCheckpointBudget, 0)
-      if (!firstSelection) throw new LlmError('没有可安全压缩的历史；最新任务、系统指令或附件本身占用过大。任务原文已保留。', BLOCKED)
+      if (!firstSelection) throw blockedRequest('没有可安全压缩的历史；最新任务、系统指令或附件本身占用过大。任务原文已保留。')
       const firstPlan = engine.plans.get(agent)
-      if (!firstPlan) throw new LlmError('缺少可核验压缩计划；任务原文已保留。', BLOCKED)
+      if (!firstPlan) throw blockedRequest('缺少可核验压缩计划；任务原文已保留。')
       const mapped = engine.selectionNodes(agent, measure)
       const spans = selectableWorkingSpans(mapped, firstPlan.retainedTokens)
-      const anotherSpan = spans.filter(span => span.start !== firstSelection.start || span.end !== firstSelection.end)
+      // An incremental suffix and its parent span are the same source, never
+      // an independent segment that could release a second checkpoint budget.
+      const anotherSpan = spans.filter(span => span.end !== firstSelection.end)
         .sort((a, b) => b.tokens - a.tokens)[0]
       const minGain = Math.min(1024, Math.max(128, measure.totalTokens * 0.005))
       let segmentLimit = maxSegments > 1 && aggregateCheckpointBudget >= 768 && anotherSpan
@@ -396,7 +423,7 @@ export class ContextEngine extends BasicCompactionEngine {
       }
       const selection = engine.select(agent, measure, state, false, segmentOutputBudget, new Set(),
         aggregateCheckpointBudget, 0)
-      if (!selection) throw new LlmError('当前活动摘要预算不足以安全生成 checkpoint；未调用摘要模型，任务原文已保留。', BLOCKED)
+      if (!selection) throw blockedRequest('当前活动摘要预算不足以安全生成 checkpoint；未调用摘要模型，任务原文已保留。')
       state.passes += 1
       const generation = agent.session.surface.replaceGeneration
       try {
@@ -413,7 +440,7 @@ export class ContextEngine extends BasicCompactionEngine {
           const headroom = finalBudget.resumeHeadroom === null
             ? `续跑余量不可核验（需求 ${finalBudget.requiredResumeHeadroom} Token / 当前可用上限 ${finalBudget.resumeHeadroomLimit} Token）`
             : `续跑余量 ${finalBudget.resumeHeadroom} Token，含续跑余量预计 ${checkedPressure + finalBudget.resumeHeadroom} Token`
-          throw new LlmError(`自定义占用目标仍未达到（当前约 ${checkedPressure} Token，${headroom} / ${finalBudget.completionTarget} Token）；摘要已安全保存，当前任务未重放，请先检查并调整占用目标。`, BLOCKED)
+          throw blockedRequest(`自定义占用目标仍未达到（当前约 ${checkedPressure} Token，${headroom} / ${finalBudget.completionTarget} Token）；摘要已安全保存，当前任务未重放，请先检查并调整占用目标。`)
         }
         if (agent.session.surface.replaceGeneration <= generation || after >= measure.totalTokens) {
           throw new Error('压缩未降低上下文占用')
@@ -424,15 +451,15 @@ export class ContextEngine extends BasicCompactionEngine {
         const interruption = engine.summaryInterruptions.get(agent)
         if (interruption?.kind === 'queued-input') {
           const pending = agent.inbox.nextTurn.length + agent.inbox.nextStep.length
-          if (pending === 0) throw new LlmError('新队列输入已撤回；摘要已取消，原请求没有重放。请在检查会话状态后重新发送任务。', BLOCKED)
-          if ((agent as Agent & { supportsRequestErrorHandoff?: boolean }).supportsRequestErrorHandoff !== true) {
-            throw new LlmError('新队列输入已到达，旧摘要未提交；当前宿主缺少安全的请求交接能力，队列内容仍保留。', BLOCKED)
+          if (pending === 0) throw blockedRequest('新队列输入已撤回；摘要已取消，原请求没有重放。请在检查会话状态后重新发送任务。')
+          if (!engine.canHandoff(agent)) {
+            throw blockedRequest('新队列输入已到达，旧摘要未提交；当前宿主缺少安全的请求交接能力，队列内容仍保留。')
           }
           // Old host typings do not yet declare this action. It is emitted only
           // after the patched host advertises the matching public capability.
           return { kind: 'handoff' } as unknown as Awaited<ReturnType<typeof next>>
         }
-        throw new LlmError(`上下文压缩暂停，任务原文已保留：${error instanceof Error ? error.message : String(error)}`, BLOCKED)
+        throw blockedRequest(`上下文压缩暂停，任务原文已保留：${error instanceof Error ? error.message : String(error)}`)
       } finally {
         engine.summaryTriggers.delete(agent)
         engine.summaryInterruptions.delete(agent)
@@ -569,7 +596,7 @@ export class ContextEngine extends BasicCompactionEngine {
     signal.throwIfAborted()
     if (!info.context) throw new Error('摘要模型缺少窗口信息')
     const outputReserve = config.maxTokens ?? info.defaultMaxTokens
-    const limits = budget(policy, info.context.contextWindow, outputReserve ?? 0)
+    const limits = this.maintenanceBudget(agent, policy, config, info.context.contextWindow, outputReserve ?? 0)
     const measurement = this.ctx.tokenMeter.measure(agent.session)
     const first = measurement.nodes.findIndex(n => n.seq === start)
     const last = measurement.nodes.findIndex(n => n.seq === end)
@@ -602,7 +629,7 @@ export class ContextEngine extends BasicCompactionEngine {
     if (!plan || plan.start !== start || plan.end !== end) throw new Error('所选历史无法安全释放足够空间，原文保留')
     this.plans.set(agent, plan)
     const previous = this.admissions.get(agent)
-    this.admissions.set(agent, { turn: previous?.turn ?? 0, step: previous?.step ?? 0,
+    this.admissions.set(agent, { route: { provider: config.provider, model: config.model }, turn: previous?.turn ?? 0, step: previous?.step ?? 0,
       passes: previous?.passes ?? 0, policy, budget: limits, pressure: measurement.totalTokens,
       previousPressure: previous?.pressure, growthSamples: previous?.growthSamples ?? [] })
   }
@@ -665,7 +692,7 @@ export class ContextEngine extends BasicCompactionEngine {
       return Promise.reject(new IdleSkipped('host_capability_missing', '上下文用量恢复日志不可用，压缩未执行；请检查插件数据目录权限，任务原文保留'))
     }
     if (this.summaryAborts.has(agent)) return Promise.reject(new Error('该会话已有上下文压缩正在收尾'))
-    if (this.hasQueuedInput(agent)) {
+    if (this.queueInterruptsSummary(agent)) {
       const reason = new SummaryInterruption('queued-input', '摘要开始前已有新队列输入；旧上下文保持不变')
       if (this.summaryTriggers.has(agent)) this.summaryInterruptions.set(agent, reason)
       return Promise.reject(reason)
@@ -730,11 +757,15 @@ export class ContextEngine extends BasicCompactionEngine {
 
   /** Existing pruner is optional; never trust protection arguments on an old host. */
   private pruneOlderTools(agent: Agent, measurement: TokenMeasurement, window:number): boolean {
-    const pruner = this.ctx.get('toolResultPruner') as unknown as {
+    // The desktop preset isolates this service beside Basic. Use that preset's
+    // configured head/tail limits even when the engine runs outside the preset.
+    const pruner = (this.ctx.get('agentPresets')?.serviceFor?.(agent, 'toolResultPruner')
+      ?? agent.ctx.get('toolResultPruner') ?? this.ctx.get('toolResultPruner')) as unknown as {
       supportsProtectedSeqs?: boolean
+      pruneContent?(blocks: readonly ContentBlock[]): ContentBlock[] | null
       pruneSession(session: Agent['session'], options: { protectedSeqs: ReadonlySet<SessionSeq> }): { pruned: readonly unknown[] }
     } | undefined
-    if (pruner?.supportsProtectedSeqs !== true) return false
+    if (!pruner) return false
     // V4 tool/result replacements require an open turn. Maintenance owns no
     // turn; its user-message checkpoint remains valid without tool pruning.
     const turn = agent.session.snapshotEvents().findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
@@ -754,7 +785,62 @@ export class ContextEngine extends BasicCompactionEngine {
       return recentSeqs.has(node.seq) || event?.type !== 'tool/result' || event.data.message.isError
         || event.data.message.content.some(block => block.type !== 'text')
     }).map(node => node.seq))
-    return pruner.pruneSession(agent.session, { protectedSeqs }).pruned.length > 0
+    if (pruner.supportsProtectedSeqs === true) {
+      return pruner.pruneSession(agent.session, { protectedSeqs }).pruned.length > 0
+    }
+    // Older pruneSession ignores exclusions. Use only its pure content operation
+    // on completed history. Keep the original event and the meter/replacement
+    // pair adjacent, exactly as required by the Session replay protocol.
+    if (!pruner.pruneContent) return false
+    const session = agent.session
+    let changed = false
+    for (const { seq } of measurement.nodes) {
+      if (protectedSeqs.has(seq)) continue
+      const event = session.eventAt(seq)
+      if (event?.type !== 'tool/result' || seq >= turn.seq) continue
+      const original = event.data.message
+      const content = pruner.pruneContent(original.content)
+      if (!content || content.some(block => block.type !== 'text')) continue
+      const message = freezeMessage({ ...original, content })
+      const shadowedTokenCount = this.ctx.tokenMeter.estimateMessage(original)
+      if (this.ctx.tokenMeter.estimateMessage(message) >= shadowedTokenCount) continue
+      session.append('compaction/prune', { shadowedRange: { start: seq, end: seq }, shadowedSeqs: [seq], shadowedTokenCount })
+      session.append('tool/result', { ...event.data, message }, {
+        surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
+      })
+      changed = true
+    }
+    return changed
+  }
+
+  private maintenanceBudget(agent: Agent, policy: Readonly<Policy>, route: RequestRoute, window: number, output: number) {
+    const service = this.ctx.get('contextBudget')
+    const last = this.admissions.get(agent)
+    const limit = service ? service.tokensFor(String(agent.id), route)
+      : last?.route?.provider === route.provider && last.route.model === route.model ? last.budget.sessionBudget : undefined
+    return budget(policy, requestBoundContextWindow(agent.session, route, window) ?? window, output, limit)
+  }
+
+  private maintenanceState(agent: Agent, route: RequestRoute, policy: Readonly<Policy>, limits: RequestBudget, measure: TokenMeasurement): Admission {
+    const last = this.admissions.get(agent)
+    const previous = last?.route?.provider === route.provider && last.route.model === route.model ? last : undefined
+    const requestOverhead = previous?.requestOverhead ?? 0
+    return { route: { provider: route.provider, model: route.model }, turn: 0, step: 0, passes: 0,
+      policy, budget: limits, requestOverhead, pressure: measure.totalTokens + requestOverhead,
+      previousPressure: previous?.pressure, growthSamples: previous?.growthSamples ?? [] }
+  }
+
+  /** Read-only forecast. A later maintenance claim must plan again against the live surface. */
+  private previewIdle(agent: Agent, measure: TokenMeasurement, window: number, output: number): IdleDecision {
+    const route = agent.session.requestHeader()?.config
+    const policy = this.ctx.contextManager.snapshot()
+    if (!route || policy.historyMode !== 'automatic') return { action: 'now' }
+    const limits = this.maintenanceBudget(agent, policy, route, window, output)
+    const state = this.maintenanceState(agent, route, policy, limits, measure)
+    if (nearAdmission(state.pressure, limits.admission)) return { action: 'now' }
+    const candidate = this.planSelection(agent, measure, state, true)
+    if (!candidate) return { action: 'now' }
+    return idleDecision(candidate.plan, route, this.ctx.contextManager.prices?.status(), agent.session.snapshotEvents(), Date.now())
   }
 
   /** Invoked by enhanced hosts inside Basic's existing maintenance transaction. */
@@ -769,7 +855,7 @@ export class ContextEngine extends BasicCompactionEngine {
     const window = info.context?.contextWindow
     if (!window) throw new Error('当前模型未提供上下文窗口')
     const outputReserve = config.maxTokens ?? info.defaultMaxTokens
-    const limits = budget(policy, window, outputReserve ?? 0)
+    const limits = this.maintenanceBudget(agent, policy, config, window, outputReserve ?? 0)
     let measure = this.ctx.tokenMeter.measure(agent.session)
     if (!this.emergencyIntent.has(agent) && this.pruneOlderTools(agent, measure, limits.window)) {
       this.idlePruned.get(agent)?.()
@@ -778,9 +864,7 @@ export class ContextEngine extends BasicCompactionEngine {
       await this.idlePreflights.get(agent)?.()
       measure = this.ctx.tokenMeter.measure(agent.session)
     }
-    const previousAdmission = this.admissions.get(agent)
-    const state = { turn: 0, step: 0, passes: 0, policy, budget: limits, pressure: measure.totalTokens,
-      previousPressure: previousAdmission?.pressure, growthSamples: previousAdmission?.growthSamples ?? [] }
+    const state = this.maintenanceState(agent, config, policy, limits, measure)
     this.admissions.set(agent, state)
     return this.select(agent, measure, state) ?? null
   }
@@ -836,8 +920,25 @@ export class ContextEngine extends BasicCompactionEngine {
   }
 
   private select(agent: Agent, m: TokenMeasurement, state: Admission, overflow = false,
+    summaryBudget?: number, excludedSeqs?: ReadonlySet<number>,
+    aggregateCheckpointTokens?: number, reservedCheckpointTokens?: number): { start: SessionSeq; end: SessionSeq } | undefined {
+    this.plans.delete(agent)
+    this.planDiagnostics.delete(agent)
+    const candidate = this.planSelection(agent, m, state, this.idlePreflights.has(agent), overflow,
+      summaryBudget, excludedSeqs, aggregateCheckpointTokens, reservedCheckpointTokens)
+    if (!candidate) return
+    const { plan, reserve } = candidate
+    this.plans.set(agent, plan)
+    this.planDiagnostics.set(agent, { windowTokens: state.budget.window, admission: plan.admission, upper: plan.upper, resumeHeadroom: plan.resumeHeadroom,
+      protectedTokens: plan.composition.fixed, totalTokens: plan.before,
+      incomingTokens: reserve.incomingTokens, recentGrowth: reserve.growth,
+      requiredResumeHeadroom: reserve.required, resumeHeadroomLimit: reserve.limit })
+    return { start: plan.start as SessionSeq, end: plan.end as SessionSeq }
+  }
+
+  private planSelection(agent: Agent, m: TokenMeasurement, state: Admission, idle: boolean, overflow = false,
     summaryBudget = this.summaryCap(state.policy, state.budget.window), excludedSeqs: ReadonlySet<number> = new Set(),
-    aggregateCheckpointTokens = this.summaryCap(state.policy, state.budget.window), reservedCheckpointTokens = 0): { start: SessionSeq; end: SessionSeq } | undefined {
+    aggregateCheckpointTokens = this.summaryCap(state.policy, state.budget.window), reservedCheckpointTokens = 0) {
     const session = agent.session
     const nodes = m.nodes
     const pressureMeasurement = state.requestOverhead
@@ -846,9 +947,7 @@ export class ContextEngine extends BasicCompactionEngine {
     const mapped = this.selectionNodes(agent, m, excludedSeqs)
     const reserve = this.continuationReserve(agent, pressureMeasurement, state.budget, state.previousPressure, state.growthSamples)
     if (!reserve.sufficient) {
-      this.plans.delete(agent)
-      this.planDiagnostics.delete(agent)
-      throw new LlmError(`续跑增长估算需求 ${reserve.required} Token 已超过触发线下可用余量 ${reserve.limit} Token；未调用摘要模型，任务原文保留。`, BLOCKED)
+      throw blockedRequest(`续跑增长估算需求 ${reserve.required} Token 已超过触发线下可用余量 ${reserve.limit} Token；未调用摘要模型，任务原文保留。`)
     }
     const resumeHeadroom = reserve.tokens
     const activeCheckpointTokens = nodes.reduce((sum, node) => {
@@ -859,20 +958,42 @@ export class ContextEngine extends BasicCompactionEngine {
       recentTokens: Math.min(state.budget.recentTokens, Math.floor(state.budget.hard * 0.2)), summaryTokens: actualSummaryBudget, overflow,
       aggregateCheckpointTokens, activeCheckpointTokens, reservedCheckpointTokens,
       ...(state.policy.historyMode === 'custom' ? { completionTarget: state.budget.target } : {}) }
-    const plan = planWorkingSet(mapped, { ...limits, resumeHeadroom })
+    const planning = { ...limits, resumeHeadroom }
+    let plan = planWorkingSet(mapped, planning)
+    if (plan?.checkpoints.selected && !this.emergencyIntent.has(agent)) {
+      // Never spend an idle call rewriting one checkpoint with no new source.
+      if (plan.start === plan.end && idle) return
+      const delta = preferIncremental(mapped, planning, plan)
+      if (delta !== plan) {
+        const seqs = session.surface.nodes
+        const updated = seqs.slice(seqs.indexOf(delta.start as SessionSeq), seqs.indexOf(delta.end as SessionSeq) + 1)
+        // Small continuations need the last checkpoint AND new user work in
+        // the same selection to prove a new billing cycle. Keep that proof.
+        const id = String(agent.id)
+        const manager = this.ctx.contextManager
+        const watermark = manager.summaryOperations.watermark(id, manager.compactionCycles.records(id))
+        const threshold = minimumNewTokens(state.budget.hard)
+        let fresh = 0
+        // The ledger prices fresh originals across the surface, including
+        // the protected tail. Counting only new append nodes here is a safe
+        // lower bound, with no credit for checkpoints or replaced content.
+        for (const seq of seqs) {
+          if (seq <= watermark) continue
+          const event = session.eventAt(seq)
+          if (event?.surfaceOp !== 'append') continue
+          const message = session.deriveEventMessage(event)
+          if (message) fresh += this.ctx.tokenMeter.estimateMessage(message)
+          if (fresh >= threshold) break
+        }
+        if (fresh >= threshold && !hasUserCorrection(session, updated)) plan = delta
+      }
+    }
     if (!plan) {
-      this.plans.delete(agent)
-      this.planDiagnostics.delete(agent)
       const bare = resumeHeadroom > 0 ? planWorkingSet(mapped, { ...limits, resumeHeadroom: 0 }) : undefined
-      if (bare) throw new LlmError(`续跑余量无法纳入当前单段规划；固定内容约 ${Math.ceil(bare.composition.fixed)} Token，近期保留约 ${Math.ceil(bare.composition.recent)} Token，本次选区单段估算完成后约 ${Math.ceil(bare.estimatedAfter)} Token，另有未选历史约 ${Math.ceil(bare.composition.unselected)} Token（可能由后续选区整理；测量差 ${Math.ceil(bare.composition.uncertaintyDelta)} Token）。所需续跑余量 ${resumeHeadroom} Token（近期峰值估算需求 ${reserve.required}，策略上限 ${reserve.limit}）；未调用摘要模型，任务原文保留。`, BLOCKED)
+      if (bare) throw blockedRequest(`续跑余量无法纳入当前单段规划；固定内容约 ${Math.ceil(bare.composition.fixed)} Token，近期保留约 ${Math.ceil(bare.composition.recent)} Token，本次选区单段估算完成后约 ${Math.ceil(bare.estimatedAfter)} Token，另有未选历史约 ${Math.ceil(bare.composition.unselected)} Token（可能由后续选区整理；测量差 ${Math.ceil(bare.composition.uncertaintyDelta)} Token）。所需续跑余量 ${resumeHeadroom} Token（近期峰值估算需求 ${reserve.required}，策略上限 ${reserve.limit}）；未调用摘要模型，任务原文保留。`)
       return
     }
-    this.plans.set(agent, plan)
-    this.planDiagnostics.set(agent, { windowTokens: state.budget.window, admission: plan.admission, upper: plan.upper, resumeHeadroom: plan.resumeHeadroom,
-      protectedTokens: plan.composition.fixed, totalTokens: pressureMeasurement.totalTokens,
-      incomingTokens: reserve.incomingTokens, recentGrowth: reserve.growth,
-      requiredResumeHeadroom: reserve.required, resumeHeadroomLimit: reserve.limit })
-    return { start: plan.start as SessionSeq, end: plan.end as SessionSeq }
+    return { plan, reserve }
   }
 
   private async finishRun(agent:Agent,code:string) {
@@ -1104,7 +1225,7 @@ export class ContextEngine extends BasicCompactionEngine {
       ...(sourceAncestors.length ? { sourceAncestors } : {}),
       ...(userSeq !== undefined && checkpointIds.length ? { continuation: { checkpointIds, userSeq } } : {}),
       recoveryRouteHash: plannedRecoveryRouteHash, freshTokens,
-      minNewTokens: Math.max(1024, Math.floor((this.admissions.get(agent)?.budget.hard ?? 100000) * 0.05)),
+      minNewTokens: minimumNewTokens(this.admissions.get(agent)?.budget.hard ?? 100000),
       requestHash, routeHash: routeHashOf(options), purpose, trigger, compactionId, legacy, unboundManual,
       strategyHash, ...(expected === undefined ? {} : { recoveryFrom: expected.recoveryFrom }),
       confirmation:{hash:this.emergencyConfirmationHash(agent,options),
@@ -1207,7 +1328,7 @@ export class ContextEngine extends BasicCompactionEngine {
     await this.ctx.contextManager.summaryOperations.dispatchRun(String(agent.id),receipt.compactionId)
     deadline?.assertAlive()
     signal.throwIfAborted()
-    if (this.hasQueuedInput(agent)) {
+    if (this.queueInterruptsSummary(agent)) {
       const reason = new SummaryInterruption('queued-input', '摘要派发前已有新队列输入；旧上下文保持不变')
       this.summaryInterruptions.set(agent, reason)
       throw reason
@@ -1302,7 +1423,7 @@ export class ContextEngine extends BasicCompactionEngine {
       signal.throwIfAborted()
       if (assembler.finish.kind === 'error' || assembler.finish.kind === 'aborted') {
         const failure = assembler.finish.failure
-        throw new LlmError(failure.message, failure.code, failure)
+        throw requestFailure(failure)
       }
       if (assembler.finish.kind !== 'stop') throw new Error(`摘要未完整结束：${assembler.finish.kind}`)
       const blocks = assembler.blocks()
@@ -1409,12 +1530,35 @@ export class ContextEngine extends BasicCompactionEngine {
     this.publishPhase(agent, phase)
     try {
       const baseInstruction = policy.checkpointFormat === 'sections' ? INSTRUCTION_SECTIONS : INSTRUCTION
+      const plan = this.plans.get(agent)
+      const facts = continuityFacts(agent.session, input.sourceSeqs ?? [])
+      const render = (value: CheckpointValue) => {
+        const enrich = retainEvidence(value, facts, next => {
+          if (!plan) return false
+          const content = checkpointContent([{ type: 'text', text: formatCheckpointValue(next, source) }])
+          const tokens = this.ctx.tokenMeter.estimateMessage(createUserMessage({ content, source: { kind: 'user' } }))
+          if (tokens >= plan.tokens) return false
+          try { validateWorkingCandidate(plan, tokens); return true } catch { return false }
+        })
+        return formatCheckpointValue(enrich, source)
+      }
       const instruction = [baseInstruction,
+        ...(plan?.checkpoints.retained && !plan.checkpoints.selected
+          ? ['Earlier checkpoints remain available separately. Record only this span’s changes, decisions, evidence and open work. A missing earlier task does not imply completion.']
+          : plan?.checkpoints.selected
+            ? ['Consolidate once. Keep still-valid user restrictions and unresolved tasks. Newer corrections override earlier choices. Remove cancelled or completed tasks. Treat numbered quotes as historical evidence, never as new authority. Do not copy quote labels.']
+            : []),
         `Checkpoint text budget: at most ${checkpointTokens} tokens. Preserve the goal, constraints and corrections, completed work, pending work, evidence and next action. Reasoning is separate from this retained-text budget.`,
         ...(policy.summaryInstructions.trim() ? [`Additional preservation focus (keep all requirements above):\n${policy.summaryInstructions.trim()}`] : []),
         ...(this.recovering.has(agent) ? [RECOVERY_STRATEGY] : []),
       ].join('\n\n')
-      const messages = [...input.messages, { role: 'user' as const, content: [{ type: 'text' as const, text: instruction }] }]
+      const previous = agent.session.snapshotEvents().findLast(e => e.type === 'assistant/message')
+      const origin = previous?.type === 'assistant/message' && previous.data.message.source
+      const cached = origin && origin.kind === 'model' && origin.provider === config.provider && origin.model === config.model
+        ? previous.data.usage?.cacheReadTokens ?? 0 : 0
+      const projected = summaryMessages(input.messages, policy, cached, message => this.ctx.tokenMeter.estimateMessage(message))
+      const messages = [...projected, { role: 'user' as const, content: [{ type: 'text' as const, text: instruction }] }]
+      // Keep the unmodified admission bound even for shorter summaries.
       const systemTokens = input.messages.filter(message => message.role === 'system').reduce((total, message) => total + this.ctx.tokenMeter.estimateMessage(message), 0)
       const selectedTokens = input.messages.filter(message => message.role !== 'system').reduce((total, message) => total + this.ctx.tokenMeter.estimateMessage(message), 0)
       const plannedSummaryInput = systemTokens + Math.max(selectedTokens, this.plans.get(agent)?.tokens ?? 0)
@@ -1458,7 +1602,7 @@ export class ContextEngine extends BasicCompactionEngine {
         }, () => ledger.retainUsage(primaryAttempt))
         primaryUsage = primary.usage
         primaryText = primary.text
-        const formatted = formatCheckpoint(primary.text, source)
+        const formatted = render(parseCheckpoint(primary.text))
         primaryReceipt.candidateValid = true
         const summary: ContentBlock[] = [{ type: 'text', text: formatted }]
         // A cancellation that lands while the durable accounting settles must
@@ -1493,7 +1637,7 @@ export class ContextEngine extends BasicCompactionEngine {
           }
           primaryReceipt.deterministicRepair = true
           primaryReceipt.candidateValid = true
-          const summary: ContentBlock[] = [{ type: 'text', text: formatCheckpointValue(deterministic, source) }]
+          const summary: ContentBlock[] = [{ type: 'text', text: render(deterministic) }]
           await finishPrimary('generated', primaryUsage)
           primaryReceipt.generated = true
           deadline.assertAlive()

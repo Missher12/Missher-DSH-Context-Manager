@@ -40,11 +40,14 @@ export interface AdmissionReadout {
   tokens: number; logRevision: number; baseline: 'none' | 'estimated' | 'usage'
   /** Recorded metadata for the measured route; missing values never imply zero. */
   window: number | null; outputReserve: number | null
+  sessionBudget?: import('./policy.ts').SessionBudgetTokens
 }
 /** One usage component: a known sum plus how many samples did not report it. */
 export interface FieldTotalReadout { sum: number; reported: number; missing: number }
 /** One settlement folded from this cut's event log; a missing component stays null. */
 export interface EfficiencyRequestRow {
+  referenceCost?: { total: number | null; partial: boolean }
+  priceTime?: number
   seq: number; time: number; turn: number; step: number
   /** How the settlement was observed; `attempt` usually means a failed or cancelled call. */
   settledBy: 'message' | 'attempt'
@@ -152,7 +155,7 @@ export interface Inspection {
 }
 export interface ContentQuery { sessionId: string; cutSeq: number; id: string; offset: number; sourceOffset?: number }
 export interface SessionUsageQuery { sessionId: string }
-export type SessionUsageReadout = SessionCostReadout & { sessionId: string; sampledAt: number; status: 'ready' | 'analysis-limit' }
+export type SessionUsageReadout = SessionCostReadout & { pricing?: import('./deepseek-period.ts').PricingStatus; sessionId: string; sampledAt: number; status: 'ready' | 'analysis-limit' }
 export interface TeamUsageQuery { sessionId: string }
 export const TEAM_REQUEST_LIMIT = 8
 export type TeamUsageRequest = Pick<EfficiencyRequestRow, 'seq' | 'time' | 'uncachedInput' | 'cacheRead' | 'cacheWrite' | 'output'>

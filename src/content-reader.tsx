@@ -1,3 +1,4 @@
+import { Drill } from './pages.tsx'
 /** Shared read-only readers for content, summaries and their original sources. */
 import { useMemo, useState } from 'react'
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -29,7 +30,7 @@ export function CheckpointBody({ text, complete, t, checked }: { text: string; c
   const raw = <pre className="cmi-body" tabIndex={0}>{text || t('noText')}</pre>
   if (!value) return raw
   const fields = [['goal', 'summaryGoal'], ['constraints', 'summaryConstraints'], ['completed', 'summaryCompleted'], ['pending', 'summaryPending'], ['evidence', 'summaryEvidence'], ['next', 'summaryNext'], ['uncertainties', 'summaryUncertainties']] as const
-  return <><div className="cmv-checkpoint-fields">{fields.map(([key, label]) => <section key={key} data-field={key}><h4>{t(label)}</h4>{typeof value[key] === 'string' ? <p>{value[key]}</p> : (value[key] as string[]).length ? <ul>{(value[key] as string[]).map((item, index) => <li key={index}>{item}</li>)}</ul> : <p className="cmv-muted">{t('noRecordedFacts')}</p>}</section>)}</div><details className="cmv-raw-summary"><summary>{t('originalSummaryText')}</summary>{raw}</details></>
+  return <><div className="cmv-checkpoint-fields">{fields.map(([key, label]) => <section key={key} data-field={key}><h4>{t(label)}</h4>{typeof value[key] === 'string' ? <p>{value[key]}</p> : (value[key] as string[]).length ? <ul>{(value[key] as string[]).map((item, index) => <li key={index}>{item}</li>)}</ul> : <p className="cmv-muted">{t('noRecordedFacts')}</p>}</section>)}</div><Drill className="cmv-raw-summary" title={t('originalSummaryText')}>{raw}</Drill></>
 }
 
 function ContentReader({ target, cutSeq, row, api, t, window, initial, onSource }: ContentDetailProps & { onSource: (row: ContentRow) => void }) {

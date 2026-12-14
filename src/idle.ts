@@ -2,6 +2,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
+import { idleSkipReasons, type IdleDecision } from './idle-strategy.ts'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-api-session-controller/types'
@@ -22,6 +24,7 @@ interface Entry {
   compactionId?: string
   attemptId?: string
   checks: number
+  offpeakAt?: number
   release: () => void
 }
 
@@ -78,6 +81,7 @@ export class IdleCompactor {
     private readonly ctx: Context,
     private readonly owns: (agent: Agent) => boolean,
     private readonly compact: (agent: Agent, signal: AbortSignal, preflight: () => Promise<void>, pruned: () => void, deadline: SummaryDeadline) => Promise<CompactionResult | null>,
+    private readonly preview: (agent: Agent, measure: TokenMeasurement, window: number, output: number) => IdleDecision,
   ) {
     ctx.on('agent/created', async ({ agent }) => { if (owns(agent)) await this.restore(agent) })
     ctx.on('agent/status', ({ agent, status }) => {
@@ -127,6 +131,13 @@ export class IdleCompactor {
     })
     ctx.on('workspace/session-stop', ({ sessionId }) => {
       for (const [agent, entry] of this.entries) if (agent.id === sessionId) this.invalidate(entry, 'stopped', '会话已停止，本轮不再整理')
+    })
+    ctx.on('context-manager/budget-changed', (id, route) => {
+      const agent = ctx.agents.get(id)
+      const entry = agent && this.entries.get(agent)
+      const current = agent?.session.requestHeader()?.config
+      if (agent && entry?.timer && entry.status.reasonCode === 'offpeak'
+        && current?.provider === route.provider && current.model === route.model) this.schedule(agent, entry)
     })
     ctx.on('settings/document-updated', () => {
       const policy = ctx.contextManager.snapshot()
@@ -195,6 +206,7 @@ export class IdleCompactor {
     entry.attemptId = undefined
     entry.compactionId = undefined
     entry.checks = 0
+    entry.offpeakAt = undefined
     entry.idleSince = Math.min(Date.now(), eligibility.completedAt)
     entry.status = { status: 'checking', dueAt: null, reasonCode: 'saving', message: '正在保存闲置计划' }
     try {
@@ -277,9 +289,10 @@ export class IdleCompactor {
     const policy = this.ctx.contextManager.snapshot()
     if (!policy.enabled || !policy.idleEnabled) { this.invalidate(entry, 'disabled', '闲置自动压缩已关闭'); return }
     const dueAt = Math.max(entry.idleSince + policy.idleMinutes * 60000, Date.now() + minimumDelay)
-    const deferred = minimumDelay >= 30000 && ['background', 'busy'].includes(entry.status.reasonCode ?? '')
-    entry.status = { ...entry.status, status: 'scheduled', reasonCode: deferred ? entry.status.reasonCode : entry.status.restored ? 'restored' : 'scheduled', dueAt,
-      restored: entry.status.restored, message: deferred ? `${entry.status.message}；30 秒后复查` : entry.status.restored ? '已恢复闲置计划，到期后核验' : '任务已完成，等待闲置检查' }
+    const retry = minimumDelay >= 30000 && ['background', 'busy'].includes(entry.status.reasonCode ?? '')
+    const offpeak = minimumDelay > 0 && entry.status.reasonCode === 'offpeak'
+    entry.status = { ...entry.status, status: 'scheduled', reasonCode: retry || offpeak ? entry.status.reasonCode : entry.status.restored ? 'restored' : 'scheduled', dueAt,
+      restored: entry.status.restored, message: offpeak ? entry.status.message : retry ? `${entry.status.message}；${minimumDelay / 1000} 秒后复查` : entry.status.restored ? '已恢复闲置计划，到期后核验' : '任务已完成，等待闲置检查' }
     entry.timer = setTimeout(() => {
       entry.timer = undefined
       this.track(this.run(agent, entry))
@@ -338,10 +351,23 @@ export class IdleCompactor {
         const current = this.ctx.contextManager.snapshot()
         this.assertReady(agent, entry, epoch, generation, route, current)
         if (entry.idleSince + current.idleMinutes * 60000 > Date.now()) throw new IdleSkipped('delay_changed', '闲置时长已调整，等待下次检查')
-        before = this.ctx.tokenMeter.measure(agent.session).totalTokens
+        const measure = this.ctx.tokenMeter.measure(agent.session)
+        before = measure.totalTokens
         entry.status = { ...entry.status, beforeTokens: before, windowTokens: window }
+        return measure
       }
-      checkEligibility()
+      const decision = this.preview(agent, checkEligibility(), window, config.maxTokens ?? info.defaultMaxTokens ?? 0)
+      if (decision.action === 'skip') throw new IdleSkipped(decision.reason, idleSkipReasons[decision.reason])
+      if (decision.action === 'defer') {
+        // A settings change may bring the next check forward. Never extend a
+        // wait to another peak window after wake-up or a tariff change.
+        entry.offpeakAt = Math.min(entry.offpeakAt ?? Infinity, decision.dueAt)
+        const wait = entry.offpeakAt - Date.now()
+        if (wait > 0) {
+          rearm = wait
+          throw new IdleSkipped('offpeak', '低谷期再检查')
+        }
+      }
       release = this.ctx.contextManager.acquireIdle()
       if (!release) { rearm = Math.min(300000, 30000 * 2 ** Math.min(entry.checks++, 4)); throw new IdleSkipped('busy', '其他会话正在整理，稍后检查') }
       const record = await store.claim(eligibility, attemptId, before)

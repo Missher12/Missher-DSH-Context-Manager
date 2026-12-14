@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { pricingStatusSchema } from './price-schema.ts'
+import { SESSION_BUDGET_PRESETS } from './policy.ts'
 import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { TEAM_REQUEST_LIMIT } from './inspector-types.ts'
 
@@ -12,6 +14,17 @@ export function emergencyConfirmSchema(){return z.object({sessionId:sessionId(),
 export function emergencyPlanSchema(){return z.object({token:z.string().uuid(),expiresAt:count(),cycle:count(),warning:z.string().max(300),model:z.string().max(240),deadline:z.string().max(200),estimatedInput:count()}).strict()}
 export function recoveryResultSchema() { return z.object({ granted: z.literal(true) }).strict() }
 export function idleQuerySchema() { return z.object({ sessionId: sessionId() }).strict() }
+const manualBudget = () => count().positive().refine(n => SESSION_BUDGET_PRESETS.includes(n))
+export function sessionBudgetTokensSchema() { return z.union([manualBudget(), z.literal('max')]) }
+export function sessionBudgetQuerySchema() {
+  return z.object({ sessionId: sessionId(), provider: z.string().min(1).max(256), model: z.string().min(1).max(256),
+    tokens: sessionBudgetTokensSchema().nullable().optional() }).strict()
+}
+export function sessionBudgetViewSchema() {
+  return z.object({ available: z.boolean(), selected: sessionBudgetTokensSchema().nullable(),
+    effective: count().nullable(), presets: z.array(manualBudget()).max(10).optional(), supportsMax: z.boolean().optional(),
+    automatic: count().nullable().optional(), maximum: count().nullable().optional() }).strict()
+}
 export function compatibilityQuerySchema() { return z.object({}).strict() }
 export function hostCapabilityReadoutSchema() { return z.object({ state: z.enum(['supported', 'unsupported', 'unknown']),
   reason: z.string().max(300), reasonCode: z.enum(['registry-unavailable', 'registry-unreadable', 'compaction-host-missing',
@@ -70,11 +83,13 @@ export function teamUsageReadoutSchema() { return z.object({
   referenceCost: z.number().min(0).max(Number.MAX_SAFE_INTEGER).nullable(), costPartial: z.boolean(),
 }).strict() }
 export function sessionUsageReadoutSchema() { return z.object({
+  pricing: pricingStatusSchema.optional(),
   sessionId: sessionId(), sampledAt: count(), status: z.enum(['ready', 'analysis-limit']), hasRecords: z.boolean(), settledAttempts: count(), retries: count(),
   requestTokens: count(), requestTokensPartial: z.boolean(),
-  summary: z.object({ tokens: count(), attempts: count(), unknownAttempts: count() }).strict().nullable(),
+  summary: z.object({ tokens: count(), attempts: count(), unknownAttempts: count(), cost: z.number().finite().nonnegative().nullable().optional() }).strict().nullable(),
+  crossedPeriod: z.boolean().optional(),
   peak: z.number().finite().nonnegative().nullable(), offpeak: z.number().finite().nonnegative().nullable(), total: z.number().finite().nonnegative().nullable(),
-  partial: z.boolean(), issues: z.array(z.enum(['missing-usage', 'unknown-route', 'unknown-period', 'cache-write', 'maintenance-overlap', 'summary-unpriced', 'host-difference'])).max(7),
+  partial: z.boolean(), issues: z.array(z.enum(['missing-usage', 'unknown-route', 'unknown-period', 'cache-write', 'maintenance-overlap', 'summary-unpriced', 'host-difference', 'unknown-price'])).max(8),
 }).strict() }
 export function contentQuerySchema() { return z.object({ sessionId: sessionId(), cutSeq: seq(), id: z.string().min(1).max(100), offset: count(), sourceOffset: count().optional() }).strict() }
 const contentRowSchema = () => z.object({ id: z.string(), seq: seq(), title: z.string().max(160), source: z.string().max(200), category: category(), tokens: count(), current: z.boolean(), images: count() }).strict()
@@ -99,7 +114,8 @@ const efficiencySchema = () => z.object({
     attempts: count(), unknownAttempts: count(), purposeSplit: z.literal(false), note: z.string().min(1).max(600) }).strict().nullable(),
   maintenanceSuspects: count(),
   cacheHitRatio: z.number().min(0).max(1).nullable(),
-  requests: z.array(z.object({ seq: seq(), time: count(), turn: count(), step: count(), settledBy: z.enum(['message', 'attempt']),
+  requests: z.array(z.object({ seq: seq(), time: count(), priceTime: count().optional(),
+    referenceCost: z.object({ total: z.number().finite().nonnegative().nullable(), partial: z.boolean() }).strict().optional(), turn: count(), step: count(), settledBy: z.enum(['message', 'attempt']),
     routeKnown: z.boolean(), retry: count(), provider: z.string().max(200), model: z.string().max(200),
     uncachedInput: count().nullable(), cacheRead: count().nullable(), cacheWrite: count().nullable(), output: count().nullable(),
     maintenanceSuspect: z.boolean() }).strict()).max(200),
@@ -129,7 +145,7 @@ export function inspectionSchema() { return z.object({
   sessionId: sessionId(), cursor: seq(), cutSeq: seq(), sampledAt: count(), historical: z.boolean(),
   pressure: z.object({ projected: count(), input: count(), window: count().nullable() }).nullable(),
   admission: z.object({ tokens: count(), logRevision: count(), baseline: z.enum(['none', 'estimated', 'usage']),
-    window: count().positive().nullable(), outputReserve: count().nullable() }).strict().optional(),
+    window: count().positive().nullable(), outputReserve: count().nullable(), sessionBudget: sessionBudgetTokensSchema().optional() }).strict().optional(),
   model: z.object({ provider: z.string(), model: z.string(), effort: z.string().nullable(), maxTokens: count().nullable() }).nullable(),
   parts: z.array(z.object({ category: category(), tokens: count(), count: count() })).max(8),
   official: z.object({ system: count(), tools: count(), messages: count() }).nullable(),
@@ -154,6 +170,9 @@ export function contentPageSchema() { return z.object({ sessionId: sessionId(), 
 export const TYPERT_REMOTE = {
   package: '@missher/dsh-context-manager',
   descriptors: [
+    { id: '@missher/dsh-context-manager#contextBudget/configure', service: 'contextBudget', namespace: 'contextBudget', method: 'configure', invocation: { kind: 'direct' },
+      parameters: [{ name: 'query', wire: 'query', source: 'json', codec: { mode: 'strict', typeSymbol: '@missher/dsh-context-manager#SessionBudgetQuery', create: sessionBudgetQuerySchema } }],
+      cancellation: { parameter: 'signal' }, result: { mode: 'strict', typeSymbol: '@missher/dsh-context-manager#SessionBudgetView', create: sessionBudgetViewSchema } },
     {id:'@missher/dsh-context-manager#contextInspector/compatibility',service:'contextInspector',namespace:'contextInspector',method:'compatibility',invocation:{kind:'direct'},
       parameters:[{name:'query',wire:'query',source:'json',codec:{mode:'strict',typeSymbol:'@missher/dsh-context-manager#CompatibilityQuery',create:compatibilityQuerySchema}}],
       cancellation:{parameter:'signal'},result:{mode:'strict',typeSymbol:'@missher/dsh-context-manager#HostCapabilityReadout',create:hostCapabilityReadoutSchema}},

@@ -28,19 +28,33 @@ function setDomInput(input, value) {
   Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, value)
   input.dispatchEvent(new window.Event('input', { bubbles: true }))
 }
-function menuItems() { return [...document.querySelectorAll('[role="menu"] button[role="menuitem"]')] }
-function findMenuItem(text) { return menuItems().find(item => item.textContent.includes(text)) }
-async function clickMenuOption(trigger, text) {
-  await act(async () => trigger.click())
-  const option = findMenuItem(text)
-  assert.ok(option, `menu option is available: ${text}`)
+function selected(group) { return group.querySelector('[aria-checked=true]').textContent }
+function findSegment(group, text) {
+  return [...group.querySelectorAll('[role=radio]')].find(item => item.textContent === text)
+}
+async function chooseSegment(group, text) {
+  const option = findSegment(group, text)
+  assert.ok(option && !option.disabled, `enabled segment: ${text}`)
   await act(async () => option.click())
 }
+function hintFor(label) {
+  return [...document.querySelectorAll('.cm-copy')].find(row => row.querySelector('.cm-label')?.textContent === label)?.querySelector('.cm-note')?.textContent ?? ''
+}
+function controlled(button) { return document.getElementById(button.getAttribute('aria-controls')) }
+async function back() { await act(async () => document.querySelector('.cm-subpage:not([hidden]) > .cm-back').click()) }
+async function enterPage(selector) {
+  const page = document.querySelector(selector)
+  const button = document.querySelector('[aria-controls="' + page.id + '"]')
+  assert.ok(!button.closest('[hidden]'), 'page trigger is visible')
+  await act(async () => button.click())
+  assert.equal(page.hidden, false)
+}
 async function editCustomNumber(id, value) {
-  let control = document.getElementById(id)
-  if (control.tagName !== 'INPUT') await clickMenuOption(control, '自定义')
-  control = document.getElementById(id)
-  await act(async () => setDomInput(control, value))
+  if (id === 'context-manager-triggerPercent') {
+    await chooseSegment(document.getElementById(id), '自定义')
+    id = 'context-manager-customTrigger'
+  }
+  await act(async () => setDomInput(document.getElementById(id), value))
 }
 function runFact(label) {
   const dt = [...document.querySelectorAll('.cmv-run-facts dt')].find(node => node.textContent === label)
@@ -67,7 +81,46 @@ test('settings status keeps one shared summary row while host capability loads',
     assert.equal(typeof resolveCompatibility, 'function')
     assert.ok(document.querySelector('.cm-detail--loading .cm-detail-summary'), 'loading has the same summary-row structure as the ready state')
     await act(async () => { resolveCompatibility(host); await new Promise(resolve => setTimeout(resolve, 0)) })
-    assert.ok(document.querySelector('details.cm-detail > summary.cm-detail-summary'), 'ready uses that same summary-row structure')
+    assert.ok(document.querySelector('.cm-detail > .cm-detail-summary'), 'ready uses that same summary-row structure')
+  } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
+})
+
+test('inline controls keep drafts on drill-in and restore focus on Escape without saving', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' })
+  globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const snapshot = { status: 'ready', writable: true, mode: 'host', revision: 1, value: { policy: { ...defaults } } }
+  let writes = 0
+  const form = { subscribe: () => () => {}, getSnapshot: () => snapshot, mutate: async () => { writes++; return true } }
+  const root = createRoot(document.getElementById('root'))
+  const key = (node, key) => act(async () => node.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))
+  try {
+    await act(async () => root.render(React.createElement(client.ContextSettings, { form })))
+    const trigger = document.getElementById('context-manager-triggerPercent')
+    await key(findSegment(trigger, '80%'), 'ArrowRight')
+    assert.equal(selected(trigger), '85%')
+    assert.equal(document.activeElement, findSegment(trigger, '85%'))
+    await editCustomNumber('context-manager-triggerPercent', '83')
+    await chooseSegment(document.getElementById('context-manager-historyMode'), '限制压缩后占用')
+    const target = document.getElementById('context-manager-targetPercent')
+    await act(async () => target.closest('.cm-step').lastElementChild.click())
+    assert.equal(target.value, String(defaults.targetPercent + 1))
+    await key(target, 'ArrowDown')
+    assert.equal(target.value, String(defaults.targetPercent))
+    assert.equal(document.querySelectorAll('select, details, [role=combobox], [aria-haspopup=listbox], [role=menu], input[type=number]').length, 0)
+    const advanced = document.querySelector('.cm-native-advanced')
+    advanced.focus()
+    await act(async () => advanced.click())
+    assert.equal(document.activeElement, controlled(advanced).querySelector('.cm-back'))
+    assert.equal(document.querySelector('.cm-home').hidden, true)
+    await editCustomNumber('context-manager-toolResultsMaxChars', '245000')
+    await key(document.activeElement, 'Escape')
+    assert.equal(document.activeElement, advanced)
+    assert.equal(controlled(advanced).hidden, true)
+    assert.equal(document.querySelector('.cm-home').hidden, false)
+    assert.equal(document.getElementById('context-manager-customTrigger').value, '83')
+    await act(async () => advanced.click())
+    assert.equal(document.getElementById('context-manager-toolResultsMaxChars').value, '245000')
+    assert.equal(writes, 0)
   } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
 })
 
@@ -79,11 +132,11 @@ test('custom numeric units stay in the accessible setting name and leave centere
   const root = createRoot(document.getElementById('root'))
   try {
     await act(async () => root.render(React.createElement(client.ContextSettings, { form })))
-    await act(async () => document.querySelector('.cm-native-advanced summary').click())
-    await clickMenuOption(document.querySelector('#context-manager-toolResultsMaxChars'), '自定义')
+    await act(async () => document.querySelector('.cm-native-advanced').click())
     const input = document.querySelector('#context-manager-toolResultsMaxChars')
     assert.equal(input?.tagName, 'INPUT', 'custom value remains directly editable')
-    assert.match(input.closest('.cm-native-value').querySelector('.cm-label').textContent, /字符/, 'full unit remains visible in the setting name')
+    assert.match(input.getAttribute('aria-label'), /字符/)
+    assert.match(input.closest('.cm-step').querySelector('small').textContent, /字符/, 'full unit remains visible beside the number')
     assert.equal(input.closest('.cm-native-value').querySelector('.cm-native-input-wrap').style.getPropertyValue('--cm-unit-padding'), '',
       'unit text does not consume symmetric space inside the input')
   } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
@@ -144,7 +197,7 @@ test('settings section contains only policy controls and does not read any sessi
     const capabilityStatus = document.querySelector('[role="status"]')?.textContent ?? ''
     assert.match(capabilityStatus, /自动压缩已就绪/)
     assert.doesNotMatch(capabilityStatus, /官方 Basic/, 'the concise readiness line does not imply Basic was replaced')
-    const capabilityDetails = document.querySelector('details.cm-detail')?.textContent ?? ''
+    const capabilityDetails = document.querySelector('.cm-detail-facts')?.textContent ?? ''
     assert.match(capabilityDetails, /0\.2\.1-rc\.4/)
     assert.match(capabilityDetails, /agentPresets\.compactionHost\.register\(owner, registration\)/)
     assert.match(capabilityDetails, /请求前接入/)
@@ -152,17 +205,17 @@ test('settings section contains only policy controls and does not read any sessi
     assert.match(capabilityDetails, /宿主引擎替换（可选）/)
     assert.doesNotMatch(capabilityDetails, /Host cannot register|宿主能力不支持|provider 注册未注册/)
     assert.equal(document.querySelectorAll('.cm-detail-interfaces li').length, 4, 'each optional interface remains a distinct accessible list item')
-    assert.match(document.querySelector('.cm-native-help[aria-label^="开始压缩: "]')?.getAttribute('aria-label') ?? '', /新消息和预留空间可能让检查提前/)
+    assert.match(hintFor('开始压缩'), /新消息和预留空间可能让检查提前/)
     assert.equal(document.querySelectorAll('style').length, 2)
     assert.equal(document.querySelectorAll('style:not([data-plugin="dsh-context-manager"])').length, 0,
       'page and nested settings styles must not be claimed by another plugin')
     assert.equal(document.querySelectorAll('[role="tab"]').length, 0)
-    assert.equal(document.querySelector('#context-manager-historyMode').textContent, '自动保留')
-    assert.equal(document.querySelector('#context-manager-toolResultsMode').textContent, '观察')
+    assert.equal(selected(document.querySelector('#context-manager-historyMode')), '自动保留')
+    assert.equal(selected(document.querySelector('#context-manager-toolResultsMode')), '观察')
     const trigger = document.querySelector('#context-manager-triggerPercent')
-    assert.equal(trigger.textContent, '80%', 'the default trigger remains 80%')
-    await clickMenuOption(trigger, '70%')
-    assert.equal(trigger.textContent, '70%', 'choosing a preset stages the threshold change')
+    assert.equal(selected(trigger), '80%', 'the default trigger remains 80%')
+    await chooseSegment(trigger, '70%')
+    assert.equal(selected(trigger), '70%', 'choosing a preset stages the threshold change')
   } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
 })
 test('optional provider registration never hides a blocked or failed active compaction path', async () => {
@@ -180,7 +233,7 @@ test('optional provider registration never hides a blocked or failed active comp
       await act(async () => root.render(React.createElement(client.ContextPage, { form, compatibility })))
       assert.ok(document.querySelector('[role="alert"]'), 'an unavailable active path remains an actionable error')
       assert.doesNotMatch(document.querySelector('[role="alert"]').textContent, /已就绪/)
-      assert.equal(document.querySelector('details.cm-detail').textContent.split(failure).length - 1, 1,
+      assert.equal(document.querySelector('.cm-detail-facts').textContent.split(failure).length - 1, 1,
         'the actual startup failure is retained once')
     } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
   }
@@ -206,7 +259,7 @@ test('client registers the native conversation tab after trajectory and binds it
     remote: { $mount: async () => () => {}, contextInspector: {} },
     sessions: { binding: id => { bindings.push(id); return { session: { projections: { faceOf: key => {
       projectionFaces.push(key)
-      assert.ok(key === 'contextPressure' || key === 'tokenUsage', `unexpected projection ${key}`)
+      assert.ok(key === 'contextPressure' || key === 'tokenUsage' || key === 'contextManagerDiagnostics', `unexpected projection ${key}`)
       return key === 'contextPressure' ? pulse : usagePulse
     } } } } } },
     modelDirectories: { directoryFor: id => { directories.push(id); return { store: directory } } },
@@ -220,7 +273,7 @@ test('client registers the native conversation tab after trajectory and binds it
   assert.deepEqual(bindings, ['visible-session'])
   assert.equal(slots[0].inject('visible-session').directory, directory)
   assert.deepEqual(directories, ['visible-session'])
-  assert.deepEqual([...new Set(projectionFaces)].sort(), ['contextPressure', 'tokenUsage'])
+  assert.deepEqual([...new Set(projectionFaces)].sort(), ['contextManagerDiagnostics', 'contextPressure', 'tokenUsage'])
   for (const dispose of disposers) dispose?.()
 })
 
@@ -376,7 +429,7 @@ test('the session total and every legend row follow one completeness rule instea
 })
 
 test('read-only view hides only its own composer, restores drafts and reads only the selected body by default', async () => {
-  const dom = new JSDOM(`<div data-conversation-content data-conversation-session="visible-session"><div data-conversation-scroll><div id="root"></div><div data-composer-seat style="display: flex; color: red"><textarea>unsent draft</textarea></div></div></div><div data-conversation-content data-conversation-session="other-session"><div data-conversation-scroll><div data-composer-seat><textarea>other draft</textarea></div></div></div>`, { url: 'http://localhost' })
+  const dom = new JSDOM(`<div data-conversation-content data-conversation-session="visible-session"><div data-slot><div data-slot-children><div data-conversation-scroll><div id="root"></div><div data-composer-seat style="display: flex; color: red"><textarea>unsent draft</textarea></div></div></div></div></div><div data-conversation-content data-conversation-session="other-session"><div data-conversation-scroll><div data-composer-seat><textarea>other draft</textarea></div></div></div>`, { url: 'http://localhost' })
   globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
   const state = { status: 'ready', writable: true, revision: 1, value: { policy: defaults } }
   const form = { subscribe: () => () => {}, getSnapshot: () => state }
@@ -407,12 +460,13 @@ test('read-only view hides only its own composer, restores drafts and reads only
     assert.equal(document.querySelector('.cmv-legend'), null, 'the duplicated category legend is gone')
     assert.equal(document.querySelectorAll('.cmv-events > li').length, 2)
     assert.match(document.querySelector('.cmv-record-detail').textContent, /减少 10 · 50\.00%/)
-    await click('全部记录'); assert.equal(document.querySelectorAll('.cmv-events > li').length, 4)
     assert.match(document.querySelector('.cmi-body').textContent, /read-only content/)
-    await click('收起当前有效内容'); assert.equal(document.querySelector('#cmi-content-panel'), null)
+    await back(); assert.equal(document.querySelector('#cmi-content-panel'), null)
+    await click('全部记录'); assert.equal(document.querySelectorAll('.cmv-events > li').length, 4)
+    await back()
     await click('展开当前有效内容')
     assert.equal(reads, 2)
-    await click('收起当前有效内容'); assert.equal(document.querySelector('#cmi-content-panel'), null)
+    await back(); assert.equal(document.querySelector('#cmi-content-panel'), null)
     await act(async () => root.render(null))
     assert.equal(seat.style.display, 'flex'); assert.equal(seat.style.color, 'red')
     assert.equal(seat.hasAttribute('hidden'), false); assert.equal(seat.hasAttribute('inert'), false)
@@ -472,7 +526,7 @@ test('compact previews reset per target, stay collapsed on refresh, and cancel s
     await settle()
     assert.equal(content(), null); await click('展开当前有效内容')
     assert.ok(content()); assert.equal(bodies[2].query.sessionId, 'b'); assert.equal(bodies[2].query.offset, 0)
-    await click('收起当前有效内容')
+    await back()
     assert.equal(bodies[2].signal.aborted, true)
     await reply(bodies[2], 'late body from b')
     assert.equal(content(), null); assert.ok(!document.body.textContent.includes('late body from b'))
@@ -494,7 +548,7 @@ test('compact previews reset per target, stay collapsed on refresh, and cancel s
     assert.equal(document.querySelectorAll('.cmi-content-list > button[aria-pressed]').length, 1)
     assert.equal(bodies.at(-1).query.id, 'event:50')
     await reply(bodies.at(-1), 'last page body')
-    await click('收起当前有效内容')
+    await back()
     await act(async () => root.render(null))
     await render('a'); await settle()
     assert.equal(content(), null, 'reopening starts with compact preview')
@@ -519,18 +573,23 @@ test('settings UI stages edits, validates them and saves the complete policy wit
   try {
     await act(async () => root.render(React.createElement(client.ContextSettings, { form })))
     assert.equal(document.querySelector('style').dataset.plugin, 'dsh-context-manager')
-    assert.match(document.querySelector('.cm-native-help[aria-label^="开始压缩: "]')?.getAttribute('aria-label') ?? '', /新消息和预留空间可能让检查提前/)
-    assert.equal(document.querySelector('#context-manager-idleMinutes').textContent, '15 分钟', 'the default idle wait remains 15 minutes')
+    assert.match(hintFor('开始压缩'), /新消息和预留空间可能让检查提前/)
+    assert.equal(document.querySelector('#context-manager-idleMinutes').value, '15', 'the default idle wait remains 15 minutes')
     assert.equal(document.querySelector('#context-manager-idleMinPercent') === null, true, 'idle compaction has no occupancy control')
-    await act(async () => document.querySelector('#context-manager-triggerPercent').click())
-    assert.ok(findMenuItem('80%'), '80% remains available as a threshold preset')
-    assert.ok(findMenuItem('85%'), '85% remains available as a threshold preset')
-    await act(async () => document.querySelector('#context-manager-triggerPercent').click())
+    assert.ok(findSegment(document.getElementById('context-manager-triggerPercent'), '80%'), '80% remains available as a threshold preset')
+    assert.ok(findSegment(document.getElementById('context-manager-triggerPercent'), '85%'), '85% remains available as a threshold preset')
     const buttons = () => [...document.querySelectorAll('button')]
-    await clickMenuOption(document.querySelector('#context-manager-triggerPercent'), '70%')
+    const wait = document.getElementById('context-manager-idleMinutes')
+    const waitRow = wait.closest('.cm-native-value')
+    await act(async () => waitRow.querySelector('.cm-step > button:last-child').click())
+    assert.equal(wait.value, '16')
+    assert.equal(waitRow.querySelectorAll('.cm-reset').length, 0, 'changing the wait must not add a duplicate reset row')
+    await act(async () => document.querySelector('.cm-presets [aria-label="15 分钟"]').click())
+    assert.equal(wait.value, '15', 'the quick choice still restores the default wait')
+    await chooseSegment(document.querySelector('#context-manager-triggerPercent'), '70%')
     assert.equal(writes.length, 0)
-    assert.equal(document.querySelector('#context-manager-triggerPercent').textContent, '70%')
-    await clickMenuOption(document.querySelector('#context-manager-idleMinutes'), '30 分钟')
+    assert.equal(selected(document.querySelector('#context-manager-triggerPercent')), '70%')
+    await act(async () => document.querySelector('.cm-presets [aria-label="30 分钟"]').click())
     await act(async () => buttons().find(b => b.textContent === '保存设置').click())
     assert.equal(writes.length, 1); assert.equal(writes[0].revision, 4)
     assert.equal(writes[0].ops[0].value.triggerPercent, 70)
@@ -539,7 +598,8 @@ test('settings UI stages edits, validates them and saves the complete policy wit
     assert.equal(writes[0].ops[0].value.recentTokens, 20000)
     assert.equal(writes[0].ops[0].value.idleMinutes, 30, 'a real input event is included in the save')
     assert.equal(form.getSnapshot().value.policy.idleMinutes, 30, 'the form store returns the saved policy')
-    assert.equal(document.querySelector('#context-manager-idleMinutes').textContent, '30 分钟', 'the rendered control reads back the saved value')
+    assert.equal(document.querySelector('#context-manager-idleMinutes').value, '30', 'the rendered control reads back the saved value')
+    assert.equal(waitRow.querySelectorAll('.cm-reset').length, 0)
     const feedback = document.querySelector('.cm-feedback[role="status"]')?.textContent ?? ''
     assert.equal(feedback, '设置已保存。', 'a successful save confirms persistence without claiming unsupported features are active')
     assert.doesNotMatch(feedback, /请求前检查|闲置整理.*生效/)
@@ -575,10 +635,9 @@ test('settings: idle fields preserve invalid drafts, save focus, and handle stal
     assert.match(document.body.textContent, /未保存/)
     assert.equal(writes[0].ops[0].value.idleMinutes, 30)
     assert.equal(writes[0].ops[0].value.summaryInstructions, '保留用户约束与验收命令')
-    await act(async () => document.querySelector('.cm-native-input-menu').click())
-    assert.ok(menuItems().length > 0)
+    assert.ok(document.querySelector('.cm-step button:enabled'))
     await act(async () => { snapshot = { ...snapshot, writable: false }; listeners.forEach(cb => cb()) })
-    assert.equal(menuItems().length, 0, 'a portaled menu closes when settings become read-only')
+    assert.equal(document.querySelectorAll('.cm-step button:enabled, .cm-segments button:enabled, [role=menu]').length, 0, 'no editing options remain enabled in read-only mode')
     assert.equal(document.getElementById('context-manager-idleMinutes').disabled, true)
     assert.equal(save().disabled, true)
     assert.match(document.body.textContent, /不支持保存/)
@@ -615,7 +674,7 @@ test('idle status refreshes after task completion even without a pressure change
   } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
 })
 
-test('native price popover lazily reads real session usage, refreshes and isolates retries and session changes', async () => {
+test('compact price indicator reads before opening, refreshes and isolates retries and session changes', async () => {
   const dom = new JSDOM('<div id="root"></div><button id="outside">Outside</button>', { url: 'http://localhost' })
   globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
   const listeners = new Set()
@@ -624,19 +683,22 @@ test('native price popover lazily reads real session usage, refreshes and isolat
   let usageRevision = 0
   const usageListeners = new Set()
   const usagePulse = { subscribe: cb => { usageListeners.add(cb); return () => usageListeners.delete(cb) }, getSnapshot: () => usageRevision }
+  let summarySeq = 0
+  const summaryListeners = new Set()
+  const summaryPulse = { subscribe: cb => { summaryListeners.add(cb); return () => summaryListeners.delete(cb) }, getSnapshot: () => summarySeq }
   const reads = []
   const readUsage = sessionId => signal => new Promise((resolve, reject) => reads.push({ sessionId, signal, resolve, reject }))
-  const props = sessionId => ({ sessionId, directory, usagePulse, readUsage: readUsage(sessionId) })
+  const props = sessionId => ({ sessionId, directory, usagePulse, summaryPulse, readUsage: readUsage(sessionId) })
   const usage = (sessionId, patch = {}) => ({ sessionId, sampledAt: 1000, status: 'ready', hasRecords: true,
     settledAttempts: 3, retries: 1, requestTokens: 3_000_000, requestTokensPartial: true,
     summary: { tokens: 120_000, attempts: 2, unknownAttempts: 1 }, peak: 10.04, offpeak: 5.02,
     total: 15.06, partial: true, issues: ['missing-usage', 'unknown-route'], ...patch })
-  const flush = async () => act(async () => new Promise(resolve => setTimeout(resolve, 0)))
+  const flush = async (ms = 0) => act(async () => new Promise(resolve => setTimeout(resolve, ms)))
   const root = createRoot(document.getElementById('root'))
   const trigger = () => document.querySelector('.cmi-peak button')
   try {
     await act(async () => root.render(React.createElement(client.PeakIndicator, props('price-session'))))
-    assert.equal(reads.length, 0, 'session usage is lazy until the user opens the local panel')
+    assert.equal(reads.length, 1, 'the inline estimate starts reading without a click')
     await act(async () => trigger().click())
     await flush()
     const dialog = document.querySelector('[role="dialog"]')
@@ -646,33 +708,46 @@ test('native price popover lazily reads real session usage, refreshes and isolat
     assert.equal(reads.length, 1)
     assert.equal(reads[0].sessionId, 'price-session')
     assert.equal(dialog.querySelectorAll('input').length, 0, 'the popover reads recorded session usage instead of asking for hand-entered tokens')
-    assert.match(dialog.querySelector('.cmi-usage-state')?.textContent ?? '', /正在读取本会话记录/)
+    assert.match(dialog.querySelector('.cmi-usage-state')?.textContent ?? '', /读取中/)
     await act(async () => reads[0].reject(new Error('offline')))
     await flush()
-    assert.match(dialog.querySelector('[role="alert"]')?.textContent ?? '', /暂时无法读取用量/)
+    assert.match(dialog.querySelector('[role="alert"]')?.textContent ?? '', /读取失败/)
     await act(async () => [...dialog.querySelectorAll('button')].find(button => button.textContent === '重试').click())
-    await flush()
+    await flush(280)
     assert.equal(reads.length, 2, 'the visible retry starts a fresh session usage read')
-    await act(async () => reads[1].resolve(usage('price-session')))
+    const changed = { peak: { cache: 0.05, input: 2, output: 7 }, offpeak: { cache: 0.01, input: 1, output: 3 } }
+    const checkedAt = Date.now()
+    await act(async () => reads[1].resolve(usage('price-session', {
+      sampledAt: checkedAt, pricing: { checkedAt, nextCheckAt: checkedAt + 86_400_000,
+        calendars: [], tariff: { since: checkedAt, flash: changed, pro: changed, rule: { from: 1, to: 4, windows: [[495,680],[785,1050]] } } },
+    })))
     await flush()
-    assert.match(dialog.querySelector('.cmi-usage-total')?.textContent ?? '', /3,000,000 Token · 部分字段未知/)
+    assert.match(trigger().textContent, /约 ¥15\.06\*/)
+    assert.match(dialog.textContent, /今日已同步/)
+    assert.match(dialog.textContent, /周一至周四 08:15–11:20、13:05–17:30/)
+    assert.doesNotMatch(dialog.textContent, /09:00–12:00/)
+    assert.deepEqual([...dialog.querySelectorAll('table td')].map(td=>td.textContent), ['¥0.05','¥0.01','¥2','¥1','¥7','¥3'])
+    assert.equal(dialog.querySelector('.cmi-usage-total strong').textContent, '约 ¥15.06')
+    assert.equal(dialog.querySelectorAll('details, .cm-subpage:not([hidden])').length, 0)
+    await enterPage('.cmi-price-details:has(.cmi-price-totals)')
+    assert.match(dialog.querySelector('.cmi-price-details:has(.cmi-price-totals)').textContent, /3,000,000 Token/)
     assert.match(dialog.querySelector('.cmi-price-totals').textContent, /¥10\.04.*¥5\.02.*¥15\.06/)
     assert.match(dialog.querySelector('.cmi-price-badge')?.textContent ?? '', /部分估算/)
-    assert.match(dialog.querySelector('.cmi-usage-summary')?.textContent ?? '', /120,000 Token · 另有用量未知/)
-    assert.match(dialog.querySelector('.cmi-usage-issues')?.textContent ?? '', /缺少 Token 数据/)
+    assert.match(dialog.querySelector('.cmi-price-details:has(.cmi-price-totals)').textContent, /120,000 Token · 1 次未知/)
+    assert.match(dialog.querySelector('.cmi-usage-issues')?.textContent ?? '', /部分用量缺失/)
 
     await act(async () => { usageRevision++; usageListeners.forEach(callback => callback()) })
-    await flush()
+    await flush(280)
     assert.equal(reads.length, 3, 'usagePulse refreshes the open panel from the session projection')
     assert.equal(reads[1].signal.aborted, true, 'a newer usage read cancels the previous read')
     await act(async () => reads[2].resolve(usage('price-session', { requestTokens: 4_000_000, peak: null, offpeak: null, total: null, issues: ['unknown-route'] })))
     await flush()
-    assert.match(dialog.querySelector('.cmi-usage-total')?.textContent ?? '', /4,000,000 Token/)
-    assert.match(dialog.querySelector('.cmi-price-totals').textContent, /高峰已估算—低谷已估算—已估算部分—/)
-    assert.match(dialog.querySelector('.cmi-usage-issues')?.textContent ?? '', /没有可用的官方模型价格/)
+    assert.match(dialog.querySelector('.cmi-price-details:has(.cmi-price-totals)').textContent, /4,000,000 Token/)
+    assert.match(dialog.querySelector('.cmi-price-totals').textContent, /高峰—低谷—合计—/)
+    assert.match(dialog.querySelector('.cmi-usage-issues')?.textContent ?? '', /无官方单价/)
 
     await act(async () => { usageRevision++; usageListeners.forEach(callback => callback()) })
-    await flush()
+    await flush(280)
     assert.equal(reads.length, 4)
     await act(async () => root.render(React.createElement(client.PeakIndicator, props('next-session'))))
     assert.equal(reads[3].signal.aborted, true, 'changing sessions cancels the in-flight read and remounts a closed panel')
@@ -687,20 +762,20 @@ test('native price popover lazily reads real session usage, refreshes and isolat
     await act(async () => reads[4].resolve(usage('next-session', { requestTokens: 420, requestTokensPartial: false,
       settledAttempts: 1, retries: 0, summary: null, peak: 0.12, offpeak: 0.03, total: 0.15, partial: false, issues: [] })))
     await flush()
-    assert.match(document.querySelector('.cmi-usage-total')?.textContent ?? '', /420 Token/)
+    assert.match(document.querySelector('.cmi-usage-total')?.textContent ?? '', /约 ¥0\.15/)
 
     await act(async () => { usageRevision++; usageListeners.forEach(callback => callback()) })
-    await flush()
+    await flush(280)
     assert.equal(reads.length, 6, 'an open same-session panel refreshes on the first usage pulse')
-    assert.match(document.querySelector('.cmi-usage-total')?.textContent ?? '', /420 Token/, 'the last same-session result stays visible while refreshing')
+    assert.match(document.querySelector('.cmi-usage-total')?.textContent ?? '', /约 ¥0\.15/, 'the last same-session result stays visible while refreshing')
     await act(async () => { usageRevision++; usageListeners.forEach(callback => callback()) })
-    await flush()
+    await flush(280)
     assert.equal(reads.length, 7, 'a second pulse starts a newer same-session read')
     assert.equal(reads[5].signal.aborted, true, 'the newer pulse cancels the earlier same-session read')
     await act(async () => reads[6].resolve(usage('next-session', { requestTokens: 0, requestTokensPartial: false,
       settledAttempts: 1, retries: 0, summary: null, peak: 0, offpeak: 0, total: 0, partial: false, issues: [] })))
     await flush()
-    assert.equal(document.querySelector('.cmi-usage-total strong')?.textContent, '0 Token', 'a known zero total is distinct from any nonzero token count')
+    assert.equal(document.querySelector('.cmi-usage-total strong')?.textContent, '约 ¥0.00', 'a known zero total is distinct from any nonzero token count')
     assert.match(document.querySelector('.cmi-price-totals').textContent, /¥0.*¥0.*¥0/, 'known zero fees remain distinct from unknown fees')
     await act(async () => reads[5].reject(new Error('late cancelled read')))
     await flush()
@@ -711,14 +786,22 @@ test('native price popover lazily reads real session usage, refreshes and isolat
     assert.equal(document.querySelector('[role="dialog"]'), null); assert.equal(document.activeElement, trigger())
     const readsWhenClosed = reads.length
     await act(async () => { usageRevision++; usageListeners.forEach(callback => callback()) })
-    await flush()
-    assert.equal(reads.length, readsWhenClosed, 'a usage pulse does not read session data while the panel is closed')
+    await flush(280)
+    assert.equal(reads.length, readsWhenClosed + 1, 'the closed indicator refreshes after a settlement')
+    await act(async () => reads.at(-1).resolve(usage('next-session', { total: 0.001, partial: false, issues: [] })))
+    assert.match(trigger().textContent, /< ¥0\.01/)
+    await act(async () => { summarySeq++; summaryListeners.forEach(callback => callback()) })
+    await act(async () => { summarySeq++; summaryListeners.forEach(callback => callback()) })
+    await flush(280)
+    assert.equal(reads.length, readsWhenClosed + 2, 'a burst of idle summary changes produces one refresh')
+    await act(async () => reads.at(-1).resolve(usage('next-session', { total: 0.21, summary: { tokens: 123, cost: 0.05, attempts: 1, unknownAttempts: 0 } })))
+    assert.match(trigger().textContent, /约 ¥0\.21/)
     await act(async () => trigger().click())
     await flush()
-    assert.equal(reads.length, readsWhenClosed + 1, 'reopening starts a fresh read for the same Session')
+    assert.equal(reads.length, readsWhenClosed + 2, 'opening details reuses the latest read')
+    assert.match(document.querySelector('.cmi-price-totals').textContent, /其中压缩摘要¥0\.05/)
     await act(async () => document.getElementById('outside').dispatchEvent(new window.Event('pointerdown', { bubbles: true })))
     assert.equal(document.querySelector('[role="dialog"]'), null)
-    assert.equal(reads[readsWhenClosed].signal.aborted, true, 'outside dismissal cancels its in-flight read')
     await act(async () => { snapshot = { current: { provider: 'deepseek-account', model: 'future-model' } }; listeners.forEach(cb => cb()) })
     await act(async () => trigger().click())
     await flush()
@@ -881,21 +964,25 @@ test('member request details show reported zeros, unknown fields and lower bound
     assert.ok(expand, 'each readable member has its own request disclosure')
     await act(async () => expand.click())
     assert.equal(expand.getAttribute('aria-expanded'), 'true')
-    const rows = [...worker.querySelectorAll('table tbody tr')]
+    const rows = [...controlled(expand).querySelectorAll('table tbody tr')]
     assert.equal(rows[0].querySelector('time').dateTime, '1970-01-01T00:00:03.000Z')
     assert.deepEqual(rows.map(row => [...row.cells].slice(1).map(cell => cell.textContent)), [
       ['2.1K', '19.2K', '0', '760', '22.1K'], ['10.4K', '未知', '0', '900', '≥ 11.3K'],
       ['未知', '未知', '未知', '未知', '未知'],
     ])
+    await back()
     await act(async () => button('请求明细', lead).click())
-    assert.match(lead.textContent, /暂无请求记录/)
+    assert.match(controlled(button('请求明细', lead)).textContent, /暂无请求记录/)
+    await back()
     await act(async () => button('请求明细', legacy).click())
-    assert.match(legacy.textContent, /请求明细不可用/)
+    assert.match(controlled(button('请求明细', legacy)).textContent, /请求明细不可用/)
     assert.match(missing.textContent, /成员日志暂不可读/)
+    await back()
     await act(async () => button('刷新', panel).click())
+    await act(async () => expand.click())
     assert.equal(reads.length, 2)
     assert.match(panel.textContent, /正在读取团队成员/)
-    assert.ok(worker.querySelector('table'), 'refresh does not collapse or erase the last readout')
+    assert.ok(controlled(expand).querySelector('table'), 'refresh does not collapse or erase the last readout')
     await act(async () => reads[1](readout))
     assert.equal(expand.getAttribute('aria-expanded'), 'true')
   } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
@@ -992,8 +1079,8 @@ test('request status uses live admission pressure, leaves unknown cuts unknown a
     assert.equal(status().querySelector('[data-admission-tokens]').dataset.admissionTokens, '170000')
     assert.match(status().textContent, /检查线 79\.00%/)
     assert.ok(document.querySelector('#cmi-history-panel'), 'occupancy history stays reachable in the overview grid')
-    assert.equal(document.querySelector('.cmv-run-details').open, false)
-    await act(async () => document.querySelector('.cmv-run-details summary').click())
+    assert.equal(!document.querySelector('.cmv-run-details').hidden, false)
+    await enterPage('.cmv-more'); await enterPage('.cmv-run-details')
     const automaticPolicy = runFact('已保存策略')
     assert.match(automaticPolicy, /自动工作集/)
     assert.match(automaticPolicy, /近期原文预算 10% · 20,000 Token/)
@@ -1152,29 +1239,29 @@ test('binding badge does not present retained enhancement as current while refre
     assert.match(document.querySelector('.cmv-quick').textContent, /预计可继续执行/)
     behavior = 'pending'
     idleBehavior = 'pending'
-    await act(async () => document.querySelector('.cmv-run-details summary').click())
-    assert.equal(document.querySelector('.cmv-run-details').open, true)
+    await enterPage('.cmv-more'); await enterPage('.cmv-run-details')
+    assert.equal(!document.querySelector('.cmv-run-details').hidden, true)
     await refreshPulse()
     await wait(230)
     assert.equal(binding().dataset.mode, 'enhanced', 'same-session background inspection does not clear a confirmed binding while pending')
-    assert.equal(document.querySelector('.cmv-run-details').open, true, 'same-session polling does not remount or collapse run details')
+    assert.equal(!document.querySelector('.cmv-run-details').hidden, true, 'same-session polling does not remount or collapse run details')
     await refreshPulse()
     await wait(230)
     assert.equal(binding().dataset.mode, 'enhanced', 'a second pending refresh keeps the confirmed binding visible')
-    assert.equal(document.querySelector('.cmv-run-details').open, true, 'consecutive same-session refreshes preserve the open details panel')
+    assert.equal(!document.querySelector('.cmv-run-details').hidden, true, 'consecutive same-session refreshes preserve the open details panel')
     rejectPending(new Error('offline')); rejectIdle(new Error('idle offline'))
     await act(async () => new Promise(resolve => setTimeout(resolve, 0)))
     assert.equal(binding().dataset.mode, 'unknown')
     assert.equal(binding().textContent, '状态刷新失败')
     assert.match(document.querySelector('.cmv-run-details').textContent, /状态刷新失败/)
-    assert.equal(document.querySelector('.cmv-run-details').open, true, 'real failures remain visible without resetting the user-opened details')
+    assert.equal(!document.querySelector('.cmv-run-details').hidden, true, 'real failures remain visible without resetting the user-opened details')
     assert.match(runFact('功能状态'), /上次读数/,
       'retained cooperation capabilities are labeled as the last read after inspection fails')
     behavior = 'pending'
     idleBehavior = 'failure'
     await act(async () => root.render(React.createElement(client.ContextInspectorView, { target: 'other-session', form, api, pulse })))
     assert.equal(binding().dataset.mode, 'unknown', 'switching sessions cannot carry over the previous Agent badge')
-    assert.equal(document.querySelector('.cmv-run-details').open, false, 'a new session starts with collapsed run details')
+    assert.equal(!document.querySelector('.cmv-run-details').hidden, false, 'a new session starts with collapsed run details')
     rejectPending(new Error('cancelled'))
   } finally { await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document }
 })
@@ -1215,8 +1302,8 @@ test('native Basic shows only a current Context sidecar gate with its saved requ
     assert.equal(document.querySelector('.cmv-binding-status').dataset.mode, 'native')
     assert.equal(document.querySelector('.cmv-binding-status').textContent, '由系统整理',
       'the first-screen binding label stays concise')
-    assert.equal(document.querySelector('.cmv-run-details').open, false)
-    await act(async () => document.querySelector('.cmv-run-details summary').click())
+    assert.equal(!document.querySelector('.cmv-run-details').hidden, false)
+    await enterPage('.cmv-more'); await enterPage('.cmv-run-details')
     const bindingDetails = runFact('压缩方式')
     assert.match(bindingDetails, /Agent 预设 official-basic/)
     assert.match(bindingDetails, /绑定代次 4/)
@@ -1290,7 +1377,7 @@ test('percentage settings require explicit legacy migration, preserve old fields
   assert.match(document.body.textContent,/旧 Token 上限仍生效/)
   assert.equal(document.getElementById('context-manager-recentPercent'),null,'legacy capacity mode does not render percentage-only controls')
   assert.equal(document.getElementById('context-manager-example'),null,'no guessed model denominator')
-  await clickMenuOption(document.getElementById('context-manager-triggerPercent'),'70%')
+  await chooseSegment(document.getElementById('context-manager-triggerPercent'),'70%')
   await click('保存设置')
   assert.equal(writes[0].revision,12)
   assert.equal(writes[0].ops[0].value.triggerPercent,70,'the real numeric control stages and saves the trigger')
@@ -1325,13 +1412,13 @@ test('settings: checkpoint protocol selector keeps JSON default and saves sectio
   const click=async label=>act(async()=>button(label).click())
  try{
   await act(async()=>root.render(React.createElement(client.ContextSettings,{form})))
-  await act(async()=>document.querySelector('.cm-native-advanced summary').click())
+  await act(async()=>document.querySelector('.cm-native-advanced').click())
   const format=document.getElementById('context-manager-checkpointFormat')
-  assert.equal(format.textContent,'JSON 七字段','legacy config reads as JSON default without migration')
+  assert.equal(selected(format),'JSON 七字段','legacy config reads as JSON default without migration')
   assert.equal(document.getElementById('context-manager-repairPercent'),null,'obsolete repair quota is hidden from settings')
   assert.equal(document.getElementById('context-manager-formatRepairMaxTokens'),null,'obsolete repair Token cap is hidden from settings')
   assert.equal(writes.length,0)
-  await clickMenuOption(format,'Markdown 段落');await click('保存设置')
+  await chooseSegment(format,'Markdown 段落');await click('保存设置')
   assert.equal(writes[0].ops[0].value.checkpointFormat,'sections','the explicit UI choice is written to the policy')
   assert.equal(writes[0].ops[0].value.repairPercent,legacy.repairPercent,'legacy repair fields stay readable, not deleted')
   assert.equal(writes[0].ops[0].value.formatRepairMaxTokens,legacy.formatRepairMaxTokens)
@@ -1356,14 +1443,14 @@ test('settings expose the tool-result mode, thresholds and prefix switch with le
     await act(async () => root.render(React.createElement(client.ContextSettings, { form })))
     // Legacy fill-in: defaults appear without overwriting anything else, and the
     // default mode stays observe.
-    assert.match(document.querySelector('#context-manager-toolResultsMaxChars').textContent, /200000/)
-    assert.match(document.querySelector('#context-manager-toolResultsMinSavings').textContent, /400/)
-    assert.match(document.querySelector('#context-manager-archiveReadBudget').textContent, /6000/)
-    assert.match(document.querySelector('#context-manager-archiveSearchLimit').textContent, /3/)
+    assert.match(document.querySelector('#context-manager-toolResultsMaxChars').value, /200000/)
+    assert.match(document.querySelector('#context-manager-toolResultsMinSavings').value, /400/)
+    assert.match(document.querySelector('#context-manager-archiveReadBudget').value, /6000/)
+    assert.match(document.querySelector('#context-manager-archiveSearchLimit').value, /3/)
     const toolMode = document.querySelector('#context-manager-toolResultsMode')
-    assert.equal(toolMode.textContent, '观察')
-    assert.match(document.querySelector('.cm-native-help[aria-label^="工具结果处理: "]')?.getAttribute('aria-label') ?? '', /原文保留在本机/)
-    assert.match(document.querySelector('.cm-native-help[aria-label^="单次原文回读: "]')?.getAttribute('aria-label') ?? '', /单个搜索或读取结果的字符上限/)
+    assert.equal(selected(toolMode), '观察')
+    assert.match(hintFor('工具结果处理'), /原文保留在本机/)
+    assert.match(hintFor('单次原文回读'), /单个搜索或读取结果的字符上限/)
     // An unimplemented retention switch must not be offered.
     assert.equal(document.body.textContent.includes('archiveRetention'), false)
     // Empty is invalid, never zero.
@@ -1372,7 +1459,7 @@ test('settings expose the tool-result mode, thresholds and prefix switch with le
     assert.equal(save().disabled, true)
     await edit('toolResultsMaxChars', '1999')
     assert.equal(save().disabled, true, 'a value below the documented minimum stays invalid')
-    await clickMenuOption(toolMode, '安全精简')
+    await chooseSegment(toolMode, '安全精简')
     await edit('toolResultsMaxChars', '120000'); await edit('archiveSearchLimit', '8')
     assert.equal(save().disabled, false)
     await act(async () => save().click())
@@ -1385,7 +1472,7 @@ test('settings expose the tool-result mode, thresholds and prefix switch with le
     assert.equal(writes[0].ops[0].value.prefixDiagnosticsEnabled, true)
     assert.match(document.body.textContent, /已保存/)
     // Re-read after the accepted write keeps the saved mode selected.
-    assert.equal(toolMode.textContent, '安全精简')
+    assert.equal(selected(toolMode), '安全精简')
     // Empty input never becomes a saved zero, even together with a valid mode.
     await edit('archiveReadBudget', '')
     assert.equal(save().disabled, true)
@@ -1623,18 +1710,18 @@ test('settings: legacy timeout remains fixed and unchanged; adaptive is explicit
   const click=async label=>act(async()=>button(label).click())
   try {
     await act(async()=>root.render(React.createElement(client.ContextSettings,{form})))
-    await act(async()=>document.querySelector('.cm-native-advanced summary').click())
+    await act(async()=>document.querySelector('.cm-native-advanced').click())
     const timeoutMode = document.getElementById('context-manager-summaryTimeoutMode')
-    assert.equal(timeoutMode.textContent,'固定总时限')
-    assert.match(document.getElementById('context-manager-timeoutMs').textContent,/135000/)
+    assert.equal(selected(timeoutMode),'固定总时限')
+    assert.match(document.getElementById('context-manager-timeoutMs').value,/135000/)
     assert.equal(writes.length,0)
-    await clickMenuOption(timeoutMode,'按输出进展等待')
+    await chooseSegment(timeoutMode,'按输出进展等待')
     assert.equal(writes.length,0,'switch is a draft until native save succeeds')
     assert.equal(document.getElementById('context-manager-timeoutMs').disabled,true)
-    assert.match(document.getElementById('context-manager-summaryTotalMs').textContent,/600000/)
+    assert.match(document.getElementById('context-manager-summaryTotalMs').value,/600000/)
     await click('保存设置')
     assert.equal(writes[0].timeoutMs,135000);assert.equal(writes[0].summaryTimeoutMode,'adaptive')
-    await clickMenuOption(timeoutMode,'固定总时限');await click('保存设置')
+    await chooseSegment(timeoutMode,'固定总时限');await click('保存设置')
     assert.equal(writes[1].timeoutMs,135000);assert.equal(writes[1].summaryTimeoutMode,'fixed')
   } finally {await act(async()=>root.unmount());dom.window.close();delete globalThis.window;delete globalThis.document}
 })

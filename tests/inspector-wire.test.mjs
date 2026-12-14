@@ -249,3 +249,18 @@ test('emergency confirmation requires explicit unknown-cost acceptance and exact
  const result={...inspection(),compactions:[{id:'c',kind:'compact',startedAt:1,status:'failed',manual:true,applied:false,modelCallStatus:'not_dispatched'}]}
  assert.equal(roundTrip('inspect',result).compactions[0].modelCallStatus,'not_dispatched')
 })
+
+test('budget menu accepts Auto, Max and the adaptive manual scale', () => {
+  const route = { sessionId: 'slider', provider: 'local', model: 'fixture' }
+  const presets = [32000, 64000, 96000, 128000, 192000, 262144, 384000, 512000, 768000, 1024000]
+  const request = TYPERT.invocations.find(item => item.service === 'contextBudget').parameters[0].codec.create()
+  for (const tokens of [null, 'max', ...presets]) {
+    assert.equal(request.parse({ ...route, tokens }).tokens, tokens)
+    const state = { available: true, selected: tokens, supportsMax: true, effective: tokens === 'max' ? 240901 : Math.min(tokens ?? 190000, 240901),
+      presets, automatic: 190000, maximum: 240901 }
+    assert.deepEqual(roundTrip('configure', state), state)
+  }
+  for (const tokens of [0, 262000, 'auto', '384000', 1025000, -1, 1.5, 'MAX']) {
+    assert.throws(() => request.parse({ ...route, tokens }))
+  }
+})

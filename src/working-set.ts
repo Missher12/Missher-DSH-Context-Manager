@@ -1,3 +1,5 @@
+import { HEADER_FIELDS, SPAN_FIELDS, prepareWasmLayout } from './working-set-wasm.ts'
+
 /** Select whole balanced groups from the effective surface, never from shadowed history. */
 export interface WorkingNode {
   seq: number
@@ -171,64 +173,92 @@ export function selectableWorkingSpans(nodes: readonly WorkingNode[], recentToke
   }))
 }
 
+interface SpanComposition {
+  fixed: number
+  fixedCheckpoints: number
+  recent: number
+  recentCheckpoints: number
+  unselected: number
+}
+
+function planSpan(nodes: readonly WorkingNode[], limits: WorkingLimits, upper: number, resumeHeadroom: number,
+  start: number, end: number, tokens: number, selectedCheckpoints: number, retainedTokens: number,
+  { fixed, fixedCheckpoints, recent, recentCheckpoints, unselected }: SpanComposition,
+  uncertaintyDelta: number, activeCheckpoints: number): WorkingPlan | undefined {
+  const remaining = fixed + recent + unselected + uncertaintyDelta
+  if (!Number.isFinite(remaining) || remaining < 0) return undefined
+  const retainedCheckpoints = activeCheckpoints - selectedCheckpoints
+  const reservedCheckpoints = limits.reservedCheckpointTokens ?? 0
+  const checkpointAvailable = limits.aggregateCheckpointTokens === undefined ? Infinity
+    : limits.aggregateCheckpointTokens - retainedCheckpoints - reservedCheckpoints
+  const room = upper - remaining - FRAMING_TOKENS
+  const checkpointRoom = checkpointAvailable === Infinity ? Infinity : checkpointAvailable - FRAMING_TOKENS
+  const cap = Math.floor(Math.min(limits.summaryTokens, room, tokens * 0.5, checkpointRoom))
+  if (!(cap >= 256 && tokens - cap - FRAMING_TOKENS >= minimumGain(limits.total))) return undefined
+  const admissionCeiling = Math.min(limits.admission - 1, limits.hard - 1)
+  const completionTarget = limits.completionTarget
+    ?? (limits.aggregateCheckpointTokens === undefined
+      ? limits.target ?? admissionCeiling
+      : fixed + recent - fixedCheckpoints - recentCheckpoints
+        + limits.aggregateCheckpointTokens + resumeHeadroom + Math.max(0, uncertaintyDelta))
+  if (!Number.isFinite(completionTarget) || completionTarget < 0) return undefined
+  return { start: nodes[start]!.seq, end: nodes[end]!.seq, tokens,
+    before: limits.total, remaining, estimatedAfter: remaining + cap + FRAMING_TOKENS,
+    summaryTokens: cap, upper, retainedTokens, resumeHeadroom, admission: limits.admission,
+    composition: { fixed, recent, selected: tokens, unselected, uncertaintyDelta },
+    checkpoints: { active: activeCheckpoints, selected: selectedCheckpoints, retained: retainedCheckpoints,
+      ...(limits.aggregateCheckpointTokens === undefined ? {} : { budget: limits.aggregateCheckpointTokens }), reserved: reservedCheckpoints },
+    admissionCeiling, completionTarget, completionTargetCertain: uncertaintyDelta >= 0 }
+}
+
 function planWithTail(
   nodes: readonly WorkingNode[], groups: readonly Group[], limits: WorkingLimits, upper: number, recentTokens: number, resumeHeadroom: number,
+  uncertaintyDelta: number, activeCheckpoints: number,
 ): WorkingPlan | undefined {
   const { tail, retainedTokens, spans } = spansAfterTail(groups, recentTokens)
   let best: WorkingPlan | undefined
-  // Each maximal eligible contiguous span is considered once. User/system
-  // barriers remain at their original positions; no partial multi-span commit.
-  for (const span of spans) {
-    const { firstGroup, lastGroup, tokens } = span
-    let fixed = 0, recent = 0, selected = 0, unselected = 0
-    let fixedCheckpoints = 0, recentCheckpoints = 0, selectedCheckpoints = 0
+  for (const { firstGroup, lastGroup, tokens, checkpointTokens } of spans) {
+    // Preserve the original summation order for prices that cannot be represented as exact integers.
+    let fixed = 0, recent = 0, unselected = 0
+    let fixedCheckpoints = 0, recentCheckpoints = 0
     for (let index = 0; index < groups.length; index++) {
       const group = groups[index]!
       if (group.fixed) { fixed += group.tokens; fixedCheckpoints += group.checkpointTokens }
-      else if (index >= firstGroup && index <= lastGroup) { selected += group.tokens; selectedCheckpoints += group.checkpointTokens }
-      else if (tail.has(index)) { recent += group.tokens; recentCheckpoints += group.checkpointTokens }
-      else unselected += group.tokens
+      else if (index < firstGroup || index > lastGroup) {
+        if (tail.has(index)) { recent += group.tokens; recentCheckpoints += group.checkpointTokens }
+        else unselected += group.tokens
+      }
     }
-    // Delta retains calibration drift between the public measured total and the
-    // summed surface nodes. It is signed; a negative delta must never be hidden
-    // by clamping a residual to zero.
-    const uncertaintyDelta = limits.total - nodes.reduce((sum, node) => sum + node.tokens, 0)
-    const remaining = fixed + recent + unselected + uncertaintyDelta
-    if (!Number.isFinite(remaining) || remaining < 0) continue
-    const selectedSurfaceCheckpoints = nodes.reduce((sum, node) => sum + (node.checkpoint ? node.tokens : 0), 0)
-    const activeCheckpoints = limits.activeCheckpointTokens ?? selectedSurfaceCheckpoints
-    if (!Number.isFinite(activeCheckpoints) || activeCheckpoints < selectedSurfaceCheckpoints) {
-      continue
-    }
-    const retainedCheckpoints = activeCheckpoints - selectedCheckpoints
-    const reservedCheckpoints = limits.reservedCheckpointTokens ?? 0
-    const checkpointAvailable = limits.aggregateCheckpointTokens === undefined ? Infinity
-      : limits.aggregateCheckpointTokens - retainedCheckpoints - reservedCheckpoints
-    // The output cap is a feasibility estimate, never permission to drop protected facts.
-    // The caller still checks the actual framed replacement before committing.
-    const room = upper - remaining - FRAMING_TOKENS
-    const checkpointRoom = checkpointAvailable === Infinity ? Infinity : checkpointAvailable - FRAMING_TOKENS
-    const cap = Math.floor(Math.min(limits.summaryTokens, room, tokens * 0.5, checkpointRoom))
-    if (cap >= 256 && tokens - cap - FRAMING_TOKENS >= minimumGain(limits.total)) {
-      const admissionCeiling = Math.min(limits.admission - 1, limits.hard - 1)
-      // A negative calibration delta remains in `remaining` and cannot lower the promised target.
-      const completionTarget = limits.completionTarget
-        ?? (limits.aggregateCheckpointTokens === undefined
-          ? limits.target ?? admissionCeiling
-          : fixed + recent - fixedCheckpoints - recentCheckpoints
-            + limits.aggregateCheckpointTokens + resumeHeadroom + Math.max(0, uncertaintyDelta))
-      if (!Number.isFinite(completionTarget) || completionTarget < 0) continue
-      const candidate = { start: nodes[groups[firstGroup]!.start]!.seq, end: nodes[groups[lastGroup]!.end]!.seq, tokens,
-        before: limits.total, remaining, estimatedAfter: remaining + cap + FRAMING_TOKENS,
-        summaryTokens: cap, upper, retainedTokens, resumeHeadroom, admission: limits.admission,
-        composition: { fixed, recent, selected, unselected, uncertaintyDelta },
-        checkpoints: { active: activeCheckpoints, selected: selectedCheckpoints, retained: retainedCheckpoints,
-          ...(limits.aggregateCheckpointTokens === undefined ? {} : { budget: limits.aggregateCheckpointTokens }), reserved: reservedCheckpoints },
-        admissionCeiling, completionTarget, completionTargetCertain: uncertaintyDelta >= 0 }
-      if (!best || candidate.tokens > best.tokens) best = candidate
-    }
+    const candidate = planSpan(nodes, limits, upper, resumeHeadroom, groups[firstGroup]!.start, groups[lastGroup]!.end,
+      tokens, checkpointTokens, retainedTokens, { fixed, fixedCheckpoints, recent, recentCheckpoints, unselected },
+      uncertaintyDelta, activeCheckpoints)
+    if (candidate && (!best || candidate.tokens > best.tokens)) best = candidate
   }
   return best
+}
+
+function planWithWasm(
+  nodes: readonly WorkingNode[], limits: WorkingLimits, upper: number, budgets: readonly number[], resumeHeadroom: number,
+): WorkingPlan | null | undefined {
+  const layout = prepareWasmLayout(nodes)
+  if (layout === null) return undefined
+  for (const budget of budgets) {
+    const records = layout(budget)
+    if (records === null) return undefined
+    const [surfaceTokens, surfaceCheckpoints, fixed, fixedCheckpoints, recent, recentCheckpoints, selectableTokens] = records
+    const activeCheckpoints = limits.activeCheckpointTokens ?? surfaceCheckpoints!
+    if (activeCheckpoints < surfaceCheckpoints!) return null
+    let best: WorkingPlan | undefined
+    for (let i = HEADER_FIELDS; i < records.length; i += SPAN_FIELDS) {
+      const tokens = records[i + 2]!
+      const candidate = planSpan(nodes, limits, upper, resumeHeadroom, records[i]!, records[i + 1]!, tokens, records[i + 3]!, recent!,
+        { fixed: fixed!, fixedCheckpoints: fixedCheckpoints!, recent: recent!, recentCheckpoints: recentCheckpoints!,
+          unselected: selectableTokens! - tokens }, limits.total - surfaceTokens!, activeCheckpoints)
+      if (candidate && (!best || candidate.tokens > best.tokens)) best = candidate
+    }
+    if (best) return best
+  }
+  return null
 }
 
 export function planWorkingSet(nodes: readonly WorkingNode[], limits: WorkingLimits): WorkingPlan | undefined {
@@ -250,18 +280,45 @@ export function planWorkingSet(nodes: readonly WorkingNode[], limits: WorkingLim
   // The continuation reserve comes out of the planning ceiling, never out of
   // protected facts: if the fixed content cannot fit, planning is infeasible.
   const upper = Math.max(0, ceiling - headroom)
-  const groups = groupNodes(nodes)
-  // At most four linear passes. T is a preference; shrink it before declaring the
+  // Shrink the preferred tail before declaring the
   // fixed/protected remainder impossible. Provider overflow immediately requests
   // the deepest eligible reduction, without inventing a new capacity estimate.
   const budgets = limits.overflow ? [0] : [...new Set([
     limits.recentTokens, Math.floor(limits.recentTokens / 2), Math.floor(limits.recentTokens / 4), 0,
   ])]
+  const accelerated = planWithWasm(nodes, limits, upper, budgets, headroom)
+  if (accelerated !== undefined) return accelerated ?? undefined
+
+  const uncertaintyDelta = limits.total - nodes.reduce((sum, node) => sum + node.tokens, 0)
+  const surfaceCheckpoints = nodes.reduce((sum, node) => sum + (node.checkpoint ? node.tokens : 0), 0)
+  const activeCheckpoints = limits.activeCheckpointTokens ?? surfaceCheckpoints
+  if (!Number.isFinite(activeCheckpoints) || activeCheckpoints < surfaceCheckpoints) return undefined
+  const groups = groupNodes(nodes)
   for (const recentTokens of budgets) {
-    const plan = planWithTail(nodes, groups, limits, upper, recentTokens, headroom)
+    const plan = planWithTail(nodes, groups, limits, upper, recentTokens, headroom, uncertaintyDelta, activeCheckpoints)
     if (plan) return plan
   }
   return undefined
+}
+
+/**
+ * Give a leading checkpoint a rest for up to two new spans. Surface order is
+ * authoritative: a replacement usually has a higher seq than the text after it.
+ * The regular planner must still accept the exact suffix, with the entire old
+ * checkpoint charged to the aggregate budget and the same recent tail intact.
+ */
+export function preferIncremental(nodes: readonly WorkingNode[], limits: WorkingLimits, full: WorkingPlan): WorkingPlan {
+  if (limits.overflow || !full.checkpoints.selected || !limits.aggregateCheckpointTokens) return full
+  const first = nodes.findIndex(n => n.seq === full.start)
+  if (!nodes[first]?.checkpoint || nodes.filter(n => n.checkpoint).length >= 3) return full
+  let next = first
+  while (nodes[next]?.checkpoint) next++
+  if (!nodes[next]?.balancedBefore || !nodes[next - 1]!.balancedAfter) return full
+  const delta = planWorkingSet(nodes.map(n => n.checkpoint ? { ...n, protected: true } : n), limits)
+  if (!delta || delta.start !== nodes[next]!.seq || delta.end !== full.end
+    || delta.retainedTokens < full.retainedTokens || delta.summaryTokens < 1024
+    || (limits.completionTarget !== undefined && delta.estimatedAfter + delta.resumeHeadroom > limits.completionTarget)) return full
+  return delta
 }
 
 /** Preview the complete calibrated pressure, including the replacement framing. */

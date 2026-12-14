@@ -1,44 +1,42 @@
 .dsh-context-settings.cmi-peak { display: inline-flex; flex: none; max-width: none; padding: 0; margin: 0; }
-.dsh-context-settings.cmi-peak > button { display: inline-flex; align-items: center; gap: 5px; padding: 1px 5px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); font-family: var(--dsw-font-family); font-size: var(--dsh-content-font-size-secondary, 13px); line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px)); white-space: nowrap; cursor: pointer; }
+.dsh-context-settings.cmi-peak > button { display: inline-flex; align-items: center; gap: 4px; padding:0 var(--sp-4); min-height:var(--sz-24); border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); font-family: var(--dsw-font-family); font-size: var(--dsh-content-font-size-secondary, 13px); line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px)); white-space: nowrap; cursor: pointer; }
 .dsh-context-settings.cmi-peak > button:hover, .dsh-context-settings.cmi-peak > button[aria-expanded='true'] { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
-.dsh-context-settings.cmi-peak[data-period='peak'] > button { color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 70%, var(--dsw-alias-label-primary)); }
-.dsh-context-settings.cmi-peak[data-period='offpeak'] > button { color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 55%, var(--dsw-alias-label-primary)); }
-.dsh-context-settings.cmi-peak button:focus-visible, .dsh-context-settings.cmi-price-panel :is(button, a, summary):focus-visible { outline: 2px solid var(--dsw-alias-link); outline-offset: 2px; }
-.dsh-context-settings.cmi-price-panel { position: fixed; z-index: 1200; width: min(388px, calc(100vw - 24px)); max-width: none; max-height: calc(100dvh - max(12px, calc(var(--dsh-frame-top-clearance, 0px) + 20px)) - 12px); overflow: auto; padding: 16px; box-sizing: border-box; border: .5px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); box-shadow: 0 8px 28px rgb(0 0 0 / 18%); color: var(--dsw-alias-label-primary); font: 13px/1.55 var(--dsw-font-family); font-variant-numeric: tabular-nums; }
+.dsh-context-settings.cmi-peak[data-period='peak'] .cmi-clock { color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 70%, var(--dsw-alias-label-primary)); }
+.dsh-context-settings.cmi-peak[data-period='offpeak'] .cmi-clock { color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 55%, var(--dsw-alias-label-primary)); }
+.dsh-context-settings.cmi-peak button:focus-visible, .dsh-context-settings.cmi-price-panel :is(button, a):focus-visible { outline: 2px solid var(--dsw-alias-link); outline-offset: 2px; }
+.dsh-context-settings.cmi-price-panel { position: fixed; z-index: 1200; width: min(304px, calc(100vw - 24px)); max-width: none; padding: 12px 16px; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: 13px/1.55 var(--dsw-font-family); font-variant-numeric: tabular-nums; }
 .dsh-context-settings.cmi-price-panel * { box-sizing: border-box; }
 .dsh-context-settings.cmi-price-panel :is(h3, h4, p) { margin: 0; font-size: inherit; font-weight: 400; }
 .dsh-context-settings.cmi-price-panel :is(h3, h4, strong) { font-weight: 500; }
 .dsh-context-settings .cmi-price-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dsh-context-settings .cmi-price-heading h3 { overflow-wrap: anywhere; }
-.dsh-context-settings .cmi-price-note { font-size: 12px; color: var(--dsw-alias-label-secondary); }
-.dsh-context-settings.cmi-price-panel .cmi-price-period { margin: 10px 0; font-size: 12px; }
-.dsh-context-settings .cmi-price-period > span { color: var(--dsw-alias-label-secondary); }
-.dsh-context-settings .cmi-price-period[data-period='offpeak'] { color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 55%, var(--dsw-alias-label-primary)); }
-.dsh-context-settings .cmi-price-period[data-period='peak'] { color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 70%, var(--dsw-alias-label-primary)); }
-.dsh-context-settings .cmi-price-table { width: 100%; border-collapse: collapse; margin: 0 0 16px; }
-.dsh-context-settings .cmi-price-table :is(th, td) { text-align: right; padding: 6px 4px; border-bottom: .5px solid var(--dsw-alias-border-l1); font-weight: 400; }
-.dsh-context-settings .cmi-price-table th:first-child { text-align: left; padding-left: 0; }
+.dsh-context-settings.cmi-peak .cmi-estimate { color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
+.dsh-context-settings.cmi-peak sup { vertical-align: top; font-size: 11px; line-height: 1.4; }
+.dsh-context-settings.cmi-price-panel:focus { outline: none; }
+.dsh-context-settings.cmi-price-panel .cmi-price-badge { color: var(--dsw-alias-state-warn-label); background: var(--dsw-alias-state-warn-bg); border-radius: var(--dsw-radius-sm); padding:0 var(--sp-8); margin-left:var(--sp-8); font-size: 11px; }
+.dsh-context-settings.cmi-price-panel .cmi-usage-total { margin:var(--sp-4) 0; overflow-wrap: anywhere; }
+.dsh-context-settings.cmi-price-panel .cmi-usage-total strong { font-size: 24px; line-height: 1.3; letter-spacing: -.02em; }
+.dsh-context-settings .cmi-usage-state { display: flex; align-items: center; justify-content: space-between; color: var(--dsw-alias-label-secondary); }
+.dsh-context-settings .cmi-price-period { margin-bottom: 12px; font-size: 12px; }
+.dsh-context-settings .cmi-price-period span { color: var(--dsw-alias-label-secondary); }
+.dsh-context-settings.cmi-price-panel .cmi-price-details p { margin-top: var(--sp-8); font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.dsh-context-settings .cmi-price-details a { color: var(--dsw-alias-link); }
+.dsh-context-settings .cmi-price-totals { margin-top: 8px; display: grid; gap: 4px; }
+.dsh-context-settings .cmi-price-totals > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
+.dsh-context-settings .cmi-price-totals > div > :first-child { color: var(--dsw-alias-label-secondary); }
+.dsh-context-settings .cmi-price-table { width: 100%; border-collapse: collapse; margin: 4px 0; }
+.dsh-context-settings .cmi-price-table :is(th, td) { text-align: right; padding: 4px 0; font-weight: 400; }
+.dsh-context-settings .cmi-price-table th:first-child { text-align: left; }
 .dsh-context-settings .cmi-price-table thead { color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.dsh-context-settings .cmi-price-table [data-current='true'] { color: var(--dsw-alias-link); font-weight: 500; }
-.dsh-context-settings .cmi-session-usage { border-top: .5px solid var(--dsw-alias-border-l1); padding-top: 12px; }
-.dsh-context-settings .cmi-price-badge { flex: none; border-radius: 999px; padding: 1px 7px; background: var(--dsw-alias-state-warn-bg); color: var(--dsw-alias-state-warn-label); font-size: 11px; }
-.dsh-context-settings .cmi-usage-total { display: flex; flex-direction: column; gap: 2px; padding: 8px 0; }
-.dsh-context-settings .cmi-usage-total > span, .dsh-context-settings .cmi-usage-total > small { color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.dsh-context-settings .cmi-usage-total > strong { font-size: 19px; font-weight: 500; overflow-wrap: anywhere; }
-.dsh-context-settings .cmi-price-totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 10px 0; border-top: .5px solid var(--dsw-alias-border-l1); }
-.dsh-context-settings .cmi-price-totals > div { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
-.dsh-context-settings .cmi-price-totals span { font-size: 12px; color: var(--dsw-alias-label-secondary); }
-.dsh-context-settings .cmi-price-totals strong { font-size: 15px; overflow-wrap: anywhere; }
-.dsh-context-settings .cmi-price-totals > div:last-child strong { color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 55%, var(--dsw-alias-label-primary)); }
-.dsh-context-settings .cmi-usage-state { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; color: var(--dsw-alias-label-secondary); }
-.dsh-context-settings .cmi-usage-summary { margin: 0 0 8px; padding: 7px 8px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-interactive-bg-hover); font-size: 12px; }
-.dsh-context-settings .cmi-usage-issues { display: grid; gap: 4px; margin: 0; padding: 0 0 0 18px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
-.dsh-context-settings .cmi-price-rules { margin-top: 12px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
-.dsh-context-settings .cmi-price-rules summary { cursor: pointer; }
-.dsh-context-settings.cmi-price-panel .cmi-price-rules p { margin-top: 5px; }
-.dsh-context-settings .cmi-price-source { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; margin-top: 12px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
-.dsh-context-settings .cmi-price-source a { color: var(--dsw-alias-link); text-decoration: none; }
-.dsh-context-settings .cmi-price-source a:hover { text-decoration: underline; }
-.dsh-context-settings.cmi-price-panel .cmi-price-unavailable { margin: 18px 0; }
-
-.dsh-context-settings.cmi-peak .cmi-clock { font-size: 16px; line-height: 1; }
+.dsh-context-settings .cmi-price-table [data-current='true'] { color: var(--dsw-alias-label-primary); font-weight: 500; }
+@media (max-width: 600px) {
+  .dsh-context-settings.cmi-peak > button { font-size: 12px; padding-inline:0; gap: var(--sp-4); }
+}
+@media (max-width: 480px) {
+  .dsh-context-settings.cmi-peak > button { flex-direction: column; justify-content: center; line-height: 15px; gap: 0; }
+  .dsh-context-settings.cmi-peak .cmi-clock { font-size: 11px; }
+  .dsh-context-settings.cmi-peak .cmi-clock + span { display: none; }
+}
+.cmi-price-panel .cm-subpage>h2 {font-size:16px;line-height:24px;margin-bottom:var(--sp-8)}
+.cmi-price-panel .cm-subpage {overflow-wrap:anywhere}
+.cmi-price-panel .cm-home .cm-drill:last-child {padding-bottom:var(--sp-4)}

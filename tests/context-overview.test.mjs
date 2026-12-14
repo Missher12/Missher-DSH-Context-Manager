@@ -166,6 +166,22 @@ test('reduction card keeps the newest applied entry and reports an increase or u
   } finally { await h2.close() }
 })
 
+test('an off-peak wait shows the next local check time without a misleading 15-minute meter', async () => {
+  const dueAt = Date.now() + 90 * 60000
+  const h = harness({
+    idleStatus: async () => ({ status:'scheduled', reasonCode:'offpeak', dueAt, message:'低谷期再检查' }),
+    inspect: async query => ({ ...base, ...query }),
+  })
+  try {
+    await h.render('s1'); await h.settle()
+    const card = document.querySelector('.cmv-stat[data-stat="idle"]')
+    assert.match(card.textContent, /等待低谷/)
+    assert.equal(card.querySelector('.cmv-stat-value').textContent,
+      new Date(dueAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }))
+    assert.equal(card.querySelector('[data-idle-progress]'), null)
+  } finally { await h.close() }
+})
+
 test('long idle failure reasons stay compact while remaining fully keyboard-readable', async () => {
   const message = `失败原因：${'模型路由暂不可用，系统保留当前会话并等待下一次检查；'.repeat(12)}`
   const api = {

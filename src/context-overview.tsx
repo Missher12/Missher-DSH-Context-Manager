@@ -1,3 +1,4 @@
+import { Drill } from './pages.tsx'
 /** Overview cards and the on-demand summary preview for the Context page. */
 import { useEffect, useState } from 'react'
 import { Button, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -49,9 +50,10 @@ function Sparkline({ points, window, t }: { points: Inspection['pressureHistory'
 function IdleCard({ idle, policy, t }: { idle: IdleStatus | null; policy: Policy | undefined; t: InspectorText }) {
   const minutes = policy?.idleMinutes ?? null
   const scheduled = idle !== null && idle.status === 'scheduled' && idle.dueAt !== null && !busyReason(idle)
+  const offpeak = scheduled && idle.reasonCode === 'offpeak'
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    if (!scheduled) return
+    if (!scheduled || offpeak) return
     let timer: ReturnType<typeof setTimeout> | undefined
     let cancelled = false
     const tick = () => {
@@ -61,7 +63,7 @@ function IdleCard({ idle, policy, t }: { idle: IdleStatus | null; policy: Policy
     }
     timer = setTimeout(tick, 1000)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [scheduled])
+  }, [scheduled, offpeak])
   let value = '—'
   let suffix: string | null = null
   let note = ''
@@ -71,7 +73,10 @@ function IdleCard({ idle, policy, t }: { idle: IdleStatus | null; policy: Policy
   let fullMessage: string | null = null
   if (policy && !policy.idleEnabled) { label = t('idleOff'); note = t('idleDisabledHint'); state = 'off' }
   else if (idle === null) { label = t('idleUnknown'); note = t('idleUnknown') }
-  else if (scheduled && minutes !== null) {
+  else if (offpeak) {
+    value = formatTime(idle.dueAt!)
+    label = t('idleWaitingOffpeak'); state = 'counting'
+  } else if (scheduled && minutes !== null) {
     const total = minutes * 60000
     const remaining = Math.max(0, idle.dueAt! - now)
     value = clock(remaining); suffix = `/ ${clock(total)}`
@@ -224,9 +229,7 @@ function SummaryReviewPanel({ entry, current, previous, target, cutSeq, api, t, 
   }, [api, current, cutSeq, entry.id, previous?.id, target, open, t])
   return <div className="cmv-summary-review">
     <div className="cmv-summary-review-actions">
-      <Button size="sm" variant="ghost" aria-expanded={open} disabled={!current} onClick={() => setOpen(value => !value)}>{t(previous ? 'summaryCompare' : 'summaryReviewCurrent')}</Button>
-      {previous && <Button size="sm" variant="ghost" onClick={() => onOpen(previous)}>{t('viewSummarySources')}</Button>}
-    </div>
+      <Drill open={open} disabled={!current} onChange={setOpen} title={t(previous ? 'summaryCompare' : 'summaryReviewCurrent')}>
     {open && <div className="cmv-summary-review-body">
       {loading ? <p className="cmv-muted">{t('summaryCompareLoading')}</p> : error ? <p className="cmv-muted" role="status">{error}</p> : review && <>
         {review.changes ? <>
@@ -245,6 +248,10 @@ function SummaryReviewPanel({ entry, current, previous, target, cutSeq, api, t, 
         </div>
       </>}
     </div>}
+      </Drill>
+      {previous && <Button size="sm" variant="ghost" onClick={() => onOpen(previous)}>{t('viewSummarySources')}</Button>}
+    </div>
+
   </div>
 }
 

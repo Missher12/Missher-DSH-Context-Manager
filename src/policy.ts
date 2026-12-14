@@ -143,6 +143,7 @@ export function validatePolicy(p: Policy): void {
 
 export interface Budget {
   historyMode: Policy['historyMode']
+  sessionBudget?: SessionBudgetTokens
   recentTokens: number
   window: number
   outputReserve: number
@@ -153,11 +154,30 @@ export interface Budget {
   /** In automatic mode this is the admission ceiling, not the engine's planned post-compaction occupancy. */
   target: number
   /** Which constraint produced the effective admission; absolute ties win over percent/hard. */
-  admissionSource: 'percent' | 'absolute' | 'hard'
+  admissionSource: 'percent' | 'absolute' | 'hard' | 'session'
   targetSource: 'working-set' | 'percent' | 'absolute' | 'admission'
   /** Effective absolute values when enabled; null otherwise. Never falsifies the model window. */
   absoluteTrigger: number | null
   absoluteTarget: number | null
+}
+
+// Each doubling adds a midpoint and an endpoint. Keep the original 262K
+// value exact so existing choices still mean 262,144 tokens.
+export const SESSION_BUDGET_PRESETS: number[] = [1_000]
+for (let n = 2_000; Number.isSafeInteger(n); n *= 2) {
+  SESSION_BUDGET_PRESETS.push(n === 256_000 ? 262_144 : n)
+  if (Number.isSafeInteger(n * 1.5)) SESSION_BUDGET_PRESETS.push(n * 1.5)
+}
+export type SessionBudgetTokens = number | 'max'
+
+/** Start around a quarter window on small models, keeping the familiar
+ * 128K and larger steps on long ones. Never duplicate the usable maximum. */
+export function sessionBudgetPresets(window: number, hard: number): number[] {
+  if (!(window > 0 && hard > 0)) return []
+  let start = 1_000
+  while (start < 128_000 && start * 6 <= window && start * 4 < hard) start *= 2
+  const steps = SESSION_BUDGET_PRESETS.filter(n => n < hard && (n === start || n >= start * 2))
+  return steps.length <= 9 ? steps : [...steps.slice(0, 5), ...steps.slice(-4)]
 }
 
 /**
@@ -169,29 +189,30 @@ export interface Budget {
  * and therefore reports only the admission ceiling here. Custom mode additionally
  * applies the saved percentage/absolute occupancy caps and admission headroom.
  */
-export function budget(policy: Policy, window: number, outputReserve: number): Budget {
+export function budget(policy: Policy, window: number, outputReserve: number, sessionTokens?: SessionBudgetTokens): Budget {
   policy=normalizePolicy(policy)
   validatePolicy(policy)
   if (!Number.isSafeInteger(window) || window <= 0) throw new Error('当前模型未提供有效上下文窗口')
   if (!Number.isFinite(outputReserve) || outputReserve < 0) throw new Error('当前模型输出预留无效')
   const safety = Math.ceil(window * policy.safetyPercent / 100)
   const hard = Math.max(0, window - Math.ceil(outputReserve) - safety)
-  const trigger = Math.min(Math.floor(window * policy.triggerPercent / 100), hard)
+  const trigger = sessionTokens === 'max' ? hard : Math.min(sessionTokens ?? Math.floor(window * policy.triggerPercent / 100), hard)
   const percentAdmission = Math.max(0, trigger - Math.ceil(window * policy.earlyPercent / 100))
   const requestedPercentTarget = Math.floor(window * policy.targetPercent / 100)
   const percentTarget = Math.min(requestedPercentTarget, Math.floor(percentAdmission * 0.8))
-  const absoluteTrigger = policy.capacityMode !== 'percent' && policy.absoluteEnabled ? policy.absoluteTriggerTokens : null
-  const absoluteTarget = policy.capacityMode !== 'percent' && policy.historyMode === 'custom' && policy.absoluteEnabled ? policy.absoluteTargetTokens : null
-  const admission = Math.min(percentAdmission, hard, absoluteTrigger ?? Number.POSITIVE_INFINITY)
+  const absoluteTrigger = sessionTokens === undefined && policy.capacityMode !== 'percent' && policy.absoluteEnabled ? policy.absoluteTriggerTokens : null
+  const absoluteTarget = absoluteTrigger !== null && policy.historyMode === 'custom' ? policy.absoluteTargetTokens : null
+  const admission = sessionTokens === undefined ? Math.min(percentAdmission, absoluteTrigger ?? Number.POSITIVE_INFINITY) : trigger
   const target = policy.historyMode === 'automatic' ? admission : Math.min(percentTarget, absoluteTarget ?? Number.POSITIVE_INFINITY)
   // Keep the constraint that actually shaped the value: when the hard
   // envelope clamps the percentage trigger, admission inherits that bound.
   const admissionSource: Budget['admissionSource'] = absoluteTrigger !== null && admission === absoluteTrigger ? 'absolute'
-    : trigger === hard || admission === hard ? 'hard' : 'percent'
+    : trigger === hard ? 'hard' : sessionTokens === undefined ? 'percent' : 'session'
   const targetSource: Budget['targetSource'] = policy.historyMode === 'automatic' ? 'working-set'
     : absoluteTarget !== null && target === absoluteTarget ? 'absolute'
     : percentTarget < requestedPercentTarget ? 'admission' : 'percent'
-  return { historyMode: policy.historyMode, recentTokens: capacityTokens(policy, window).recent,
+  const recentTokens = Math.min(capacityTokens(policy, window).recent, sessionTokens === undefined ? Infinity : Math.floor(admission * 0.8))
+  return { historyMode: policy.historyMode, recentTokens, ...(sessionTokens === undefined ? {} : { sessionBudget: sessionTokens }),
     window, outputReserve, safety, hard, trigger, admission, target, admissionSource, targetSource, absoluteTrigger, absoluteTarget }
 }
 

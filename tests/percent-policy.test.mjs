@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {defaults,budget,capacityTokens,formatPercent,migrateCapacity,validatePolicy} from '../lib/policy.js'
+import {defaults,budget,sessionBudgetPresets,capacityTokens,formatPercent,migrateCapacity,validatePolicy} from '../lib/policy.js'
 import {composition,contextWindow} from '../lib/chart-data.js'
 
 test('percent policy follows the actual window, floor rounds and retains protocol caps',()=>{
@@ -45,4 +45,57 @@ test('historical content and composition share recorded cut window with pressure
  assert.equal(formatPercent(20000,contextWindow(cut)),'10.00%')
  assert.equal(contextWindow({...cut,historical:false,admission:{window:null}}),null)
  assert.equal(contextWindow({...cut,pressureHistory:[]}),null)
+})
+
+test('session budget selects 262K or 512K and Auto keeps the profile policy',()=>{
+ const policy={...defaults,triggerPercent:60}
+ const window=1_000_000, output=32_000
+ const automatic=budget(policy,window,output)
+ const lower=budget(policy,window,output,262_144)
+ const higher=budget(policy,window,output,512_000)
+ assert.equal(automatic.admission,590_000)
+ assert.equal(lower.admission,262_144)
+ assert.equal(higher.admission,512_000)
+ assert.equal(higher.window,window)
+ assert.equal(higher.hard,automatic.hard)
+ assert.equal(higher.admissionSource,'session')
+ assert.deepEqual(budget(policy,window,output),automatic)
+})
+
+test('session budget cannot overrun the actual model or its output reserve',()=>{
+ const window=262_144, output=32_000
+ const limits=budget(defaults,window,output,512_000)
+ assert.equal(limits.window,window)
+ assert.equal(limits.admission,window-output-Math.ceil(window*.02))
+ assert.equal(limits.admissionSource,'hard')
+ assert.ok(limits.target<=limits.hard)
+})
+
+test('session presets scale with the actual model window and usable maximum', () => {
+  for (const [window, expected] of [
+    [128000, [32000, 64000, 96000]],
+    [262144, [64000, 128000, 192000]],
+    [512000, [128000, 262144, 384000]],
+    [1000000, [128000, 262144, 384000, 512000, 768000]],
+    [2000000, [128000, 262144, 384000, 512000, 768000, 1024000, 1536000]],
+    [4000000, [128000, 262144, 384000, 512000, 768000, 1024000, 1536000, 2048000, 3072000]],
+  ]) {
+    const hard = budget(defaults, window, 16000).hard
+    assert.deepEqual(sessionBudgetPresets(window, hard), expected)
+  }
+  assert.deepEqual(sessionBudgetPresets(0, 0), [])
+  assert.deepEqual(sessionBudgetPresets(262144, 128000), [32000, 64000, 96000])
+  for (const hard of [0, 512, 8192, 64000, 262144, 500000, 20000000]) {
+    const steps = sessionBudgetPresets(32000000, hard)
+    assert.ok(steps.length <= 9 && steps.every((n, i) => n > (steps[i-1] ?? 0) && n < hard))
+  }
+})
+
+test('Max follows output and safety reserves each request while Auto respects the profile', () => {
+  const policy = { ...defaults, triggerPercent: 70 }
+  assert.equal(budget(policy, 1000000, 16000).admission, 690000)
+  assert.equal(budget(policy, 1000000, 16000, 'max').admission, 964000)
+  assert.equal(budget(policy, 1000000, 64000, 'max').admission, 916000)
+  assert.equal(budget({ ...policy, safetyPercent: 5 }, 262144, 16000, 'max').admission, 233036)
+  assert.equal(budget(policy, 128000, 128000, 'max').admission, 0)
 })

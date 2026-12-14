@@ -1,6 +1,9 @@
 /** Bilingual copy changed by the Context settings polish. */
 export const settingsZh = {
   title: '上下文管理',
+  back: '返回', more: '更多', customThreshold: '自定义阈值', decrease: '减少', increase: '增加',
+  budgetGroup: '原文与工具预算', summaryGroup: '摘要与修复', timeGroup: '时限与等待',
+  dirty: '有未保存的修改', synced: '已与当前配置同步', minuteChoices: '常用时长',
   compressionGroup: '压缩策略',
   idleGroup: '空闲整理',
   intro: '设置压缩时机与保留内容。用量见会话的“上下文”。',
@@ -87,7 +90,7 @@ export const settingsZh = {
   switchPercent: '改用百分比策略',
   capacitySavedNote: '保存后切换；旧值保留。额度随模型窗口变化。',
   idleLabel: '空闲时压缩',
-  idleHint: '任务正常结束后，空闲达到等待时长即尝试压缩，不设占用门槛；新消息会取消。',
+  idleHint: '空闲到时检查。空间充足时可跳过或等到低谷，新消息会取消。',
   idleCostNote: '整理时会额外调用模型。',
   idleMinutesLabel: '等待时长',
   idleMinutesHint: '1–1440 分钟；关闭应用后不执行。',
@@ -125,6 +128,9 @@ export const settingsZh = {
 } as const
 export type SettingsLocaleKey = keyof typeof settingsZh
 export const settingsEn: Record<SettingsLocaleKey, string> = {
+  back: 'Back', more: 'More', customThreshold: 'Custom threshold', decrease: 'Decrease', increase: 'Increase',
+  budgetGroup: 'History and tool budgets', summaryGroup: 'Summary and repair', timeGroup: 'Time limits',
+  dirty: 'Unsaved changes', synced: 'Settings up to date', minuteChoices: 'Quick durations',
   compressionGroup: 'Compaction policy',
   idleGroup: 'Idle compaction',
   title: 'Context manager',
@@ -212,7 +218,7 @@ export const settingsEn: Record<SettingsLocaleKey, string> = {
   switchPercent: 'Use percentage policy',
   capacitySavedNote: 'Switches after saving; old values remain. Allowance follows the model window.',
   idleLabel: 'Compact while idle',
-  idleHint: 'After normal task completion, attempts compaction when the idle wait expires, with no occupancy threshold. New messages cancel it.',
+  idleHint: 'Checks after the idle wait. With room to spare, may skip or wait for off-peak. New messages cancel it.',
   idleCostNote: 'Compacting uses an additional model call.',
   idleMinutesLabel: 'Wait time',
   idleMinutesHint: '1–1,440 minutes; does not run after the app closes.',

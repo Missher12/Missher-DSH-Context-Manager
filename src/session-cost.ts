@@ -1,8 +1,8 @@
-import { isOfficialDeepSeek, modelPrice, periodAt, type Period } from './deepseek-period.ts'
+import { isOfficialDeepSeek, modelPrice, periodAt, tariffAt, type Period, type Tariff, type HolidayYear } from './deepseek-period.ts'
 import type { Attribution, CostUsageGroup } from './efficiency.ts'
 
 export type SessionCostIssue = 'missing-usage' | 'unknown-route' | 'unknown-period' | 'cache-write'
-  | 'maintenance-overlap' | 'summary-unpriced' | 'host-difference'
+  | 'maintenance-overlap' | 'summary-unpriced' | 'host-difference' | 'unknown-price'
 
 export interface SessionCostReadout {
   hasRecords: boolean
@@ -11,7 +11,8 @@ export interface SessionCostReadout {
   /** Sum of the disjoint token buckets reported by ordinary session settlements. */
   requestTokens: number
   requestTokensPartial: boolean
-  summary: { tokens: number; attempts: number; unknownAttempts: number } | null
+  summary: { tokens: number; attempts: number; unknownAttempts: number; cost?: number | null } | null
+  crossedPeriod?: boolean
   peak: number | null
   offpeak: number | null
   total: number | null
@@ -21,6 +22,8 @@ export interface SessionCostReadout {
 
 export interface RequestReferenceCostInput {
   time: number
+  priceTime?: number
+  referenceCost?: { total: number | null; partial: boolean }
   provider: string
   model: string
   routeKnown: boolean
@@ -32,16 +35,19 @@ export interface RequestReferenceCostInput {
 }
 
 /** Price one recorded settlement with the same route, period, and cache-write caveats as the session estimate. */
-export function estimateRequestReferenceCost(row: RequestReferenceCostInput, includeMaintenance = false): { total: number | null; partial: boolean } {
+export function estimateRequestReferenceCost(row: RequestReferenceCostInput, includeMaintenance = false, changes?: readonly Tariff[], calendars?: readonly HolidayYear[]): { total: number | null; partial: boolean } {
   if (row.maintenanceSuspect && !includeMaintenance) return { total: null, partial: true }
   if (!row.routeKnown || !isOfficialDeepSeek({ provider: row.provider, model: row.model })) return { total: null, partial: true }
-  const price = modelPrice(row.model)
-  const period = periodAt(row.time)
+  // A client displaying a historical row uses its server-side estimate from the same profile.
+  if (row.referenceCost) return row.referenceCost
+  const time = row.priceTime ?? row.time
+  const price = modelPrice(row.model, time, changes)
+  const period = periodAt(time, tariffAt(time, changes)?.rule, calendars)
   if (!price || period === 'unknown') return { total: null, partial: true }
   const known = [row.uncachedInput, row.cacheRead, row.output].some(value => value !== null)
   if (!known) return { total: null, partial: true }
-  const scale = period === 'offpeak' ? 0.5 : 1
-  const total = ((row.cacheRead ?? 0) * price.cache + (row.uncachedInput ?? 0) * price.input + (row.output ?? 0) * price.output) * scale / 1_000_000
+  const rates = period === 'offpeak' ? price.offpeak : price
+  const total = ((row.cacheRead ?? 0) * rates.cache + (row.uncachedInput ?? 0) * rates.input + (row.output ?? 0) * rates.output) / 1_000_000
   return { total, partial: row.uncachedInput === null || row.cacheRead === null || row.output === null || row.cacheWrite === null || row.cacheWrite > 0 }
 }
 
@@ -51,21 +57,14 @@ function groupTokens(group: CostUsageGroup): number {
   return BUCKETS.reduce((sum, key) => sum + group[key].sum, 0)
 }
 
-/** Estimate only supported, non-overlapping recorded usage; unknown fields never become zero. */
-export function estimateSessionCost(attribution: Attribution): SessionCostReadout {
-  const issues = new Set<SessionCostIssue>()
-  const mirroredTokens = attribution.costUsage.reduce((sum, group) => sum + groupTokens(group), 0)
-  const hostTokens = attribution.host === undefined ? null
-    : attribution.host.uncachedInputTokens + attribution.host.cacheReadTokens + attribution.host.cacheWriteTokens + attribution.host.outputTokens
-  const requestTokens = hostTokens ?? mirroredTokens
-  let requestTokensPartial = attribution.mirrored.withoutUsage > 0
+function priceGroups(groups: readonly CostUsageGroup[], issues: Set<SessionCostIssue>) {
   let peak = 0
   let offpeak = 0
   let pricedGroups = 0
+  let crossedPeriod = false
 
-  for (const group of attribution.costUsage) {
+  for (const group of groups) {
     if (group.withoutUsage > 0 || BUCKETS.some(key => group[key].missing > 0)) {
-      requestTokensPartial = true
       issues.add('missing-usage')
     }
     if (group.maintenanceSuspect) {
@@ -73,13 +72,14 @@ export function estimateSessionCost(attribution: Attribution): SessionCostReadou
       continue
     }
 
-    const price = group.routeKnown && isOfficialDeepSeek({ provider: group.provider, model: group.model })
-      ? modelPrice(group.model) : null
+    const official = group.routeKnown && isOfficialDeepSeek(group)
+    const price = official ? group.price : null
     const tokens = groupTokens(group)
     const hasUnknownTokens = group.withoutUsage > 0 || BUCKETS.some(key => group[key].missing > 0)
     if (group.cacheWrite.sum > 0 || group.cacheWrite.missing > 0) issues.add('cache-write')
     if (!price) {
-      if (tokens > 0 || hasUnknownTokens) issues.add('unknown-route')
+      if (tokens > 0 || hasUnknownTokens) issues.add(!official ? 'unknown-route'
+        : group.period === 'unknown' ? 'unknown-period' : group.tariffSince === null ? 'unknown-price' : 'unknown-route')
       continue
     }
     // An entirely unreported settlement has no priced amount. Preserve it as
@@ -90,25 +90,62 @@ export function estimateSessionCost(attribution: Attribution): SessionCostReadou
       if (tokens > 0 || hasUnknownTokens) issues.add('unknown-period')
       continue
     }
-    const periodScale = group.period === 'offpeak' ? 0.5 : 1
-    const cost = (group.cacheRead.sum * price.cache + group.uncachedInput.sum * price.input + group.output.sum * price.output) * periodScale / 1_000_000
+    const rates = group.period === 'offpeak' ? price.offpeak : price
+    const cost = (group.cacheRead.sum * rates.cache + group.uncachedInput.sum * rates.input + group.output.sum * rates.output) / 1_000_000
     if (group.period === 'peak') peak += cost
     else offpeak += cost
+    crossedPeriod ||= group.crossedPeriod
     pricedGroups++
   }
 
+  return { peak, offpeak, pricedGroups, crossedPeriod }
+}
+
+/** Estimate only supported, non-overlapping recorded usage; unknown fields never become zero. */
+export function estimateSessionCost(attribution: Attribution): SessionCostReadout {
+  const issues = new Set<SessionCostIssue>()
+  const mirroredTokens = attribution.costUsage.reduce((sum, group) => sum + groupTokens(group), 0)
+  const hostTokens = attribution.host === undefined ? null
+    : attribution.host.uncachedInputTokens + attribution.host.cacheReadTokens + attribution.host.cacheWriteTokens + attribution.host.outputTokens
+  const requestTokens = hostTokens ?? mirroredTokens
+  const ordinary = priceGroups(attribution.costUsage, issues)
+  const requestTokensPartial = attribution.mirrored.withoutUsage > 0 || issues.has('missing-usage')
+
+  // A successful compaction has one provider-reported event. The ledger is a
+  // coverage check, not another bill: its inclusive input already contains hits.
   const summary = attribution.summaryAndRepair
-  const summaryReadout = summary === undefined ? null : {
-    // Ledger input is cache-inclusive; cacheRead/cacheWrite must not be added again.
-    tokens: summary.input + summary.output,
-    attempts: summary.attempts,
-    unknownAttempts: summary.unknownAttempts,
+  const calls = attribution.summaryUsage
+  const summaryIssues = new Set<SessionCostIssue>()
+  const pricedSummary = priceGroups(calls, summaryIssues)
+  const recorded = calls.reduce((acc, group) => {
+    acc.attempts += group.settledAttempts
+    acc.input += group.uncachedInput.sum + group.cacheRead.sum + group.cacheWrite.sum
+    acc.output += group.output.sum
+    acc.cacheRead += group.cacheRead.sum
+    acc.cacheWrite += group.cacheWrite.sum
+    acc.missing += group.withoutUsage
+    return acc
+  }, { attempts: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, missing: 0 })
+  const mismatch = summary !== undefined && (summary.attempts !== recorded.attempts || summary.unknownAttempts > 0
+    || summary.input !== recorded.input || summary.output !== recorded.output
+    || (summary.cacheRead !== undefined && summary.cacheRead !== recorded.cacheRead)
+    || (summary.cacheWrite !== undefined && summary.cacheWrite !== recorded.cacheWrite))
+  if (mismatch || summaryIssues.size || pricedSummary.pricedGroups !== calls.length) issues.add('summary-unpriced')
+  if (summaryIssues.has('unknown-period')) issues.add('unknown-period')
+  if (summaryIssues.has('unknown-price')) issues.add('unknown-price')
+  const summaryReadout = !summary && !calls.length ? null : {
+    tokens: summary ? summary.input + summary.output : recorded.input + recorded.output,
+    attempts: summary?.attempts ?? recorded.attempts,
+    unknownAttempts: summary?.unknownAttempts ?? recorded.missing,
+    cost: pricedSummary.pricedGroups > 0 ? pricedSummary.peak + pricedSummary.offpeak : null,
   }
-  if ((summary?.attempts ?? 0) > 0) issues.add('summary-unpriced')
+  const peak = ordinary.peak + pricedSummary.peak
+  const offpeak = ordinary.offpeak + pricedSummary.offpeak
+  const pricedGroups = ordinary.pricedGroups + pricedSummary.pricedGroups
   if (attribution.differences.length > 0) issues.add('host-difference')
   if (hostTokens !== null && hostTokens > 0 && attribution.costUsage.length === 0) issues.add('missing-usage')
 
-  const hasRecords = attribution.mirrored.settledAttempts > 0 || (summary?.attempts ?? 0) > 0 || (hostTokens ?? 0) > 0
+  const hasRecords = attribution.mirrored.settledAttempts > 0 || recorded.attempts > 0 || (summary?.attempts ?? 0) > 0 || (hostTokens ?? 0) > 0
   return {
     hasRecords,
     settledAttempts: attribution.mirrored.settledAttempts,
@@ -116,6 +153,7 @@ export function estimateSessionCost(attribution: Attribution): SessionCostReadou
     requestTokens,
     requestTokensPartial,
     summary: summaryReadout,
+    ...(ordinary.crossedPeriod || pricedSummary.crossedPeriod ? { crossedPeriod: true } : {}),
     peak: pricedGroups > 0 ? peak : null,
     offpeak: pricedGroups > 0 ? offpeak : null,
     total: pricedGroups > 0 ? peak + offpeak : null,

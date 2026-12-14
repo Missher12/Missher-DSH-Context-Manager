@@ -179,3 +179,23 @@ test('startup guard: a replacement during verification is rejected and never bec
    'failed verification must never bless the replacement for the next attempt')
  }finally{t.mock.restoreAll();syncBuiltinESMExports();rmSync(root,{recursive:true,force:true})}
 })
+
+test('an identical rebuild preserves startup evidence while a changed artifact requires a new process', async t => {
+  const { writeArtifact } = await import('../scripts/write-artifact.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'context-rebuild-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'engine.js')
+  await writeArtifact(file, 'export default 1')
+  const original = statSync(file, { bigint: true })
+  const startedAt = statSync(file).ctimeMs
+  pause(10) // Cross the filesystem timestamp tick before testing both writes.
+  const evidence = new Map()
+  const inspect = () => inspectStartupFiles([file], startedAt, startedAt + 1000, 1000, evidence)
+  assert.equal(inspect().ready, true)
+  await writeArtifact(file, new TextEncoder().encode('export default 1'))
+  assert.equal(statSync(file, { bigint: true }).ino, original.ino)
+  assert.equal(statSync(file, { bigint: true }).ctimeNs, original.ctimeNs)
+  await writeArtifact(file, 'export default 2')
+  assert.equal(readFileSync(file, 'utf8'), 'export default 2')
+  assert.equal(inspect().ready, false)
+})

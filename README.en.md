@@ -14,7 +14,17 @@
 | :---: | :---: | :---: |
 | **80%** by default | **15 minutes** by default | **Summary + original sources** |
 
-Idle timing starts after normal task completion. The effective request threshold also accounts for model reservations.
+After a normal task finishes, idle checks use the same session and model budget as pre-request checks. Automatic mode considers recent growth, expected space savings and available cache receipts. With room to spare, it can skip a summary or wait for a verified lower rate. New input cancels the wait.
+
+Summary requests can combine repeated log lines or refer to identical tool output within the same span. Originals and errors stay intact. Manual compaction and pre-request safeguards run without waiting for off-peak pricing.
+
+## Session cost
+
+Official DeepSeek routes show the current period and an estimated session cost. An asterisk marks a partial estimate. Select the amount for details and rates.
+
+While DSH runs, the plugin checks [DeepSeek’s public pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) once per Beijing day for peak hours and Flash and Pro rates. It catches up at launch. If verification fails, it keeps the previous rules and retries in an hour. Changes apply to estimates from verification onward. The provider’s bill is authoritative.
+
+The plugin includes the 2026 and 2027 holiday calendars. It looks up missing years in [State Council notices](https://www.gov.cn/zhengce/zuixin/), checking for the next year from October onward. Unverified years remain unpriced. Neither request sends credentials, session contents or usage.
 
 ## What survives compaction
 
@@ -36,7 +46,11 @@ flowchart LR
 
 </details>
 
-Viewing makes no model calls. Generating a summary incurs model usage; failed validation leaves the original history intact.
+When space permits, new work is summarized separately. Up to three consecutive checkpoints can stay in place before consolidation. A correction, limited space or a required check of the preceding operation may bring consolidation forward.
+
+The plugin checks short, recognizable restrictions, decisions and pending tasks against original user messages. If the model omits one and space permits, it can add up to eight quotes with message sequence numbers under Evidence. Later corrections take precedence. Check the source for complex changes.
+
+Viewing and local checks make no model calls. Generating a summary incurs model usage. Failed validation leaves the original history intact.
 
 ## Start in three steps
 

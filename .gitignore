@@ -1,5 +1,6 @@
 node_modules/
-lib/
+lib/*
+!lib/working-set.wasm
 *.tgz
 verification/profile/
 verification/*.log
@@ -19,3 +20,4 @@ verification/*
 !verification/RESULTS*.json
 
 harness-sdk
+.working-set-target/

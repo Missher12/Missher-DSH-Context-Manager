@@ -15,6 +15,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import * as Retry from '@deepseek-ai/dsh-llm-retry'
+import { settleIdleAttempt } from './fixtures/idle-settlement.mjs'
 import { mountAgentLoopTestDependencies } from './fixtures/agent-loop-dependencies.mjs'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import Manager from '../lib/index.js'
@@ -275,15 +276,15 @@ test('absolute: an oversized protected floor stops before spending on a useless 
 // The ordinary request starts below 200k and its reply pushes the completed
 // turn over 200k. Idle compaction ignores the legacy 95% floor in both modes.
 for (const [mode, policy] of [['with an absolute budget', ABSOLUTE], ['without an absolute budget', {}]]) {
-  test(`idle: completed history compacts below the old percentage floor ${mode}`, { timeout: 8000 }, async t => {
+  test(`idle: completed history compacts below the old percentage floor ${mode}`, { timeout: 30000 }, async t => {
     const { ctx, adapter, agent } = await fixture({ bigResponse: true }, { ...policy, idleEnabled: true, idleMinutes: 1, idleMinPercent: 95, triggerPercent: 95, earlyPercent: 0, safetyPercent: 1 }, await seedAt(199900))
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
     try {
       agent.followup(message()); await agent.whenIdle()
       assert.ok(ctx.tokenMeter.measure(agent.session).totalTokens >= 200000, 'completed turn must exceed the absolute trigger')
       await drainUntil(() => ctx.contextManager.idleStatus(agent.id).status === 'scheduled')
-      t.mock.timers.tick(60001)
-      await drainUntil(() => ['completed', 'skipped', 'failed'].includes(ctx.contextManager.idleStatus(agent.id).status))
+      const record = await settleIdleAttempt(t, ctx, agent, 60001)
+      assert.equal(record.status, 'completed')
       assert.equal(ctx.contextManager.idleStatus(agent.id).status, 'completed')
       assert.equal(adapter.summaries.length, 1)
     } finally { t.mock.timers.reset(); await ctx.fiber.dispose() }

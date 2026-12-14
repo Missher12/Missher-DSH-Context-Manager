@@ -41,7 +41,7 @@ for (const name of ['window', 'document', 'Node']) Object.defineProperty(scope, 
 scope.getComputedStyle = element => globalThis.window.getComputedStyle(element)
 vm.runInNewContext(primitivesBuild.outputFiles.find(file => file.path.endsWith('.cjs')).text, scope)
 const uiBuild = await build({
-  stdin: { contents: "export * from './inspector-view.tsx'; export { CompactionRecords, CompactionChart } from './inspector-charts.tsx'; export { inspectorText } from './inspector-locales.ts'", resolveDir: sourceRoot },
+  stdin: { contents: "export * from './inspector-view.tsx'; export { Pages } from './pages.tsx'; export { CompactionRecords, CompactionChart } from './inspector-charts.tsx'; export { inspectorText } from './inspector-locales.ts'", resolveDir: sourceRoot },
   write: false, bundle: true, platform: 'browser', format: 'cjs', jsx: 'automatic', target: 'es2022',
   external: ['react', 'react/*', 'react-dom', 'react-dom/*', '@deepseek-ai/dsh-client-ui-primitives'], loader: { '.css': 'text' },
   tsconfigRaw: { compilerOptions: { target: 'ES2022' } },
@@ -49,7 +49,7 @@ const uiBuild = await build({
 const uiScope = { module: { exports: {} }, AbortController, setTimeout, clearTimeout,
   require: name => name === '@deepseek-ai/dsh-client-ui-primitives' ? scope.module.exports : require(name) }
 vm.runInNewContext(uiBuild.outputFiles[0].text, uiScope)
-const { ContextInspectorView, CompactionRecords, CompactionChart, CheckpointBody, inspectorText } = uiScope.module.exports
+const { Pages, ContextInspectorView, CompactionRecords, CompactionChart, CheckpointBody, inspectorText } = uiScope.module.exports
 
 const text = value => [{ type: 'text', text: value }]
 const user = value => createUserMessage({ content: text(value), source: { kind: 'user' } })
@@ -146,8 +146,8 @@ test('recent compaction opens its archived summary and original sources only on 
     await act(async () => new Promise(resolve => setTimeout(resolve, 230)))
     assert.equal(reads.length, 1, 'only the newest applied summary is read for the preview; no other bodies are prefetched')
     assert.equal(reads[0].id, `event:${f.second}`, 'the preview reads the newest applied checkpoint')
-    await act(async () => document.querySelectorAll('.cmv-records details > summary')[1].click())
-    const buttons = [...document.querySelectorAll('.cmv-records button')].filter(button => button.textContent === '查看摘要')
+    await act(async () => document.querySelectorAll('.cmv-records .cm-event')[1].click())
+    const buttons = [...document.querySelectorAll('.cmv-event-page button')].filter(button => button.textContent === '查看摘要')
     assert.equal(buttons.length, 2, 'both the current and archived checkpoints are reachable')
     await act(async () => buttons[1].click())
     assert.equal(reads.length, 2)
@@ -193,7 +193,11 @@ test('the full inspector reads a long applied checkpoint once across a real surr
     assert.equal(document.querySelector('.cmv-summary-preview [data-field="constraints"] li').textContent, constraint)
     await click('展开全部 7 项')
     assert.equal(document.querySelectorAll('.cmv-checkpoint-reader [data-field]').length, 7)
-    assert.equal(document.querySelector('.cmv-checkpoint-reader .cmi-body').textContent, body)
+    await act(async () => document.querySelector('.cmv-checkpoint-reader .cm-drill').click())
+    const raw = document.querySelector('.cmv-raw-summary:not([hidden])')
+    assert.equal(raw.querySelector('.cmi-body').textContent, body)
+    await act(async () => raw.querySelector('.cm-back').click())
+    await act(async () => document.querySelector('.cm-subpage:not([hidden]) .cm-back').click())
     await click('原始摘要'); await click('下一段')
     assert.equal(document.querySelector('.cmv-summary > .cmi-body').textContent, body.slice(15999))
     await click('结构化摘要')
@@ -385,7 +389,7 @@ test('summary reading shows exact structured fields and preserves raw or partial
   const raw = JSON.stringify(value)
   try {
     assert.equal(typeof CheckpointBody, 'function')
-    const render = (text, complete) => act(async () => root.render(React.createElement(CheckpointBody, { text, complete, t: inspectorText('zh') })))
+    const render = (text, complete) => act(async () => root.render(React.createElement(Pages, null, React.createElement(CheckpointBody, { text, complete, t: inspectorText('zh') }))))
     await render(raw, true)
     assert.equal(document.querySelectorAll('.cmv-checkpoint-fields > section').length, 7)
     assert.match(document.querySelector('.cmv-checkpoint-fields').textContent, /保留 80% 和 15 分钟/)
@@ -419,11 +423,11 @@ test('real DOM distinguishes verified compaction triggers while legacy and histo
   const entries = [...['idle', 'pressure', 'overflow', 'manual'].map(trigger => ({ ...base, id: trigger, trigger })),
     { ...base, id: 'legacy-between', manual: true }, { ...base, id: 'legacy-task' }, { ...base, id: 'prune', kind: 'prune', trigger: 'idle' }]
   const root = createRoot(document.getElementById('root')); const t = inspectorText('zh')
-  const render = historical => act(async () => root.render(React.createElement(CompactionRecords, { data: { historical, compactions: entries }, t })))
+  const render = historical => act(async () => root.render(React.createElement(Pages, null, React.createElement(CompactionRecords, { data: { historical, compactions: entries }, t }))))
   try {
     await render(false)
     await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === '全部记录').click())
-    const labels = () => [...document.querySelectorAll('.cmv-events > li')].map(row => row.querySelector('summary > span').textContent.split(' · ').at(-1))
+    const labels = () => [...document.querySelectorAll('.cmv-events > li')].map(row => row.querySelector('.cm-event .cm-drill-title > span').textContent.split(' · ').at(-1))
     assert.deepEqual(labels(), ['工具整理', '任务内', '会话间', '手动', '溢出', '请求前', '闲置'])
     await render(true)
     assert.deepEqual(labels(), ['工具整理', '任务内', '会话间', '任务内', '任务内', '任务内', '任务内'])
@@ -442,14 +446,16 @@ test('post-checkpoint requests do not show a token subtotal when the next compac
     { id: 'legacy-next', kind: 'compact', startedAt: 2000, status: 'completed', manual: false, applied: false },
   ]
   try {
-    await act(async () => root.render(React.createElement(CompactionRecords, {
+    await act(async () => root.render(React.createElement(Pages, null, React.createElement(CompactionRecords, {
       data: { historical: false, cutSeq: 20, compactions: entries, efficiency: { requests: [] } },
       t: inspectorText('zh'), openLatest: 0,
-    })))
+    }))))
     const previousCompaction = document.querySelectorAll('.cmv-events > li')[1]
-    await act(async () => previousCompaction.querySelector('summary').click())
-    const following = [...previousCompaction.querySelectorAll('.cmv-request-details')]
-      .find(details => details.querySelector('summary').textContent.includes('checkpoint 后'))
+    await act(async () => previousCompaction.querySelector('.cm-event').click())
+    const request = [...document.querySelectorAll('.cmv-event-page:not([hidden]) .cm-drill')]
+      .find(button => button.textContent.includes('checkpoint 后'))
+    await act(async () => request.click())
+    const following = document.querySelector('.cmv-request-details:not([hidden])')
     assert.ok(following)
     assert.match(following.textContent, /缺少下一次整理的起始序号/)
     assert.doesNotMatch(following.textContent, /可读请求 Token 小计|0 Token/)

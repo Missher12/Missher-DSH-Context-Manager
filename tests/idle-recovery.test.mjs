@@ -73,6 +73,70 @@ function changePolicy(ctx, patch) {
   ctx.emit('settings/document-updated', 'context-manager', 2)
 }
 
+test('idle efficiency: a low-gain skip persists without a claim or a paid replay after restart', { timeout: 30000 }, async t => {
+  const { boot, stop } = await fixture(t)
+  const first = await boot()
+  changePolicy(first.ctx, { capacityMode:'percent', recentPercent:0.5 })
+  first.adapter.resolveModel = async (provider, model) => ({ provider, id:model, name:model, context:{contextWindow:512000} })
+  const { agent } = await completeNewTurn(first.ctx)
+  const store = first.ctx.contextManager.idleStore
+  await drainUntil(() => state(first.ctx, agent).status === 'scheduled', 'scheduled')
+  t.mock.timers.tick(delay)
+  await drainUntil(() => store.get(sessionId)?.status === 'skipped', () => JSON.stringify(state(first.ctx,agent)))
+  assert.equal(store.get(sessionId).reasonCode, 'low_gain')
+  assert.equal(store.get(sessionId).attemptId, undefined)
+  assert.equal(first.adapter.summaryCalls, 0)
+  assert.equal(agent.session.snapshotEvents().some(e => e.type === 'compaction/start'), false)
+  await stop(first.ctx)
+  const second = await boot()
+  const { agent: resumed } = await second.ctx.agents.resume({ resumeSessionId:sessionId, agentOptions:options })
+  t.mock.timers.tick(delay)
+  await immediate()
+  assert.equal(state(second.ctx, resumed).reasonCode, 'low_gain')
+  assert.equal(second.adapter.summaryCalls, 0)
+  await stop(second.ctx)
+})
+
+test('idle efficiency: a cheaper boundary keeps the original eligibility unclaimed and yields to new work', { timeout: 30000 }, async t => {
+  const { boot, stop } = await fixture(t)
+  const { ctx, adapter } = await boot()
+  changePolicy(ctx, { capacityMode:'percent', recentPercent:0.5 })
+  const route = { provider:'deepseek-official', model:'deepseek-flash' }
+  adapter.resolveModel = async (provider, model) => ({ provider, id:model, name:model, context:{contextWindow:64000} })
+  ctx.llm.registerAdapter([route.provider], adapter)
+  const manager = ctx.contextManager
+  const peak = { input:2, cache:0.04, output:8 }, offpeak = { input:1, cache:0.02, output:4 }
+  const start = Date.parse('2026-12-14T10:20:00+08:00')
+  const boundary = Date.parse('2026-12-14T11:20:00+08:00')
+  const tariff = { since:start, rule:{from:1,to:5,windows:[[540,680]]}, flash:{peak,offpeak}, pro:{peak,offpeak} }
+  t.mock.method(manager.prices, 'status', () => ({ tariff, calendars:[], checkedAt:start }))
+  const { agent } = await ctx.agents.create({ sessionId, seed:history(), agentOptions:route })
+  t.mock.timers.setTime(start)
+  const run = async () => {
+    agent.followup(message())
+    await agent.whenIdle()
+    await drainUntil(() => state(ctx,agent).reasonCode === 'scheduled', () => JSON.stringify(state(ctx,agent)))
+  }
+  await run()
+  t.mock.timers.tick(delay)
+  await drainUntil(() => state(ctx,agent).reasonCode === 'offpeak', () => JSON.stringify(state(ctx,agent)))
+  assert.equal(state(ctx,agent).dueAt, boundary)
+  const record = manager.idleStore.get(sessionId)
+  assert.equal(record.status, 'eligible')
+  assert.equal(record.attemptId, undefined)
+  assert.equal(adapter.summaryCalls, 0)
+  t.mock.timers.tick(boundary - Date.now() - 1)
+  await run()
+  t.mock.timers.tick(1)
+  assert.equal(adapter.summaryCalls, 0)
+  assert.notEqual(manager.idleStore.get(sessionId).fingerprint, record.fingerprint)
+  t.mock.timers.tick(delay)
+  await drainUntil(() => state(ctx,agent).status === 'completed', () => JSON.stringify(state(ctx,agent)))
+  assert.equal(adapter.mainCalls, 2)
+  assert.equal(adapter.summaryCalls, 1)
+  await stop(ctx)
+})
+
 async function drainUntil(predicate, description) {
   // Real fs workers must keep advancing while Date/setTimeout are mocked.
   const deadline = performance.now() + 8000
@@ -175,7 +239,7 @@ async function completeNewTurn(ctx) {
   agent.followup(message())
   await agent.whenIdle()
   const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
-  assert.equal(end.data.reason.kind, 'completed')
+  assert.equal(end.data.reason.kind, 'completed', JSON.stringify(end.data.reason))
   assert.equal(await ctx.sessions.flush(agent.session), true, 'the real JSONL backend must acknowledge durability')
   return { agent, end }
 }

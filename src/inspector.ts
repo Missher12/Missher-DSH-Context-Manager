@@ -1,7 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction/checkpoint'
-import type { ProjectionCheckpoint, SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { splitSessionStore } from './session-store.ts'
+import { pressureReplay, type Observation } from './pressure-replay.ts'
+import type { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-token-meter/client'
@@ -16,7 +18,7 @@ import { attributeSession } from './efficiency.ts'
 import { inspectQuerySchema, contentQuerySchema, sessionUsageQuerySchema, teamUsageQuerySchema } from './inspector-wire.ts'
 import { TEAM_REQUEST_LIMIT } from './inspector-types.ts'
 import type { InspectQuery, Inspection, ContentQuery, ContentPage, ContextDelta, ContextGrowth, AdmissionReadout, EfficiencyReadout, SessionUsageQuery, SessionUsageReadout, TeamUsageQuery, TeamUsageReadout, TeamUsageMemberReadout } from './inspector-types.ts'
-import { estimateSessionCost } from './session-cost.ts'
+import { estimateSessionCost, estimateRequestReferenceCost } from './session-cost.ts'
 import { aggregateTeamUsage, attributeOwnedSession, readTeamRoster, resolveSummaryCoverage, resolveVerifiedTeam, type TeamRoster } from './team-usage.ts'
 import type { IdleStatus } from './idle-types.ts'
 import type ContextManager from './index.ts'
@@ -32,7 +34,7 @@ declare module '@deepseek-ai/cordis' { interface Context { contextInspector: Con
  * An unpriced legacy replacement and any intervening route switch invalidate
  * the post-compaction comparison instead of inventing a comparable baseline.
  */
-export function contextGrowth(registry: Pick<SessionProjectionRegistry, 'restore'>, observation: Pick<SessionObservation, 'events' | 'header' | 'inheritedEventCount'>, cut: number, signal: AbortSignal): ContextGrowth {
+export function contextGrowth(registry: SessionProjectionRegistry, observation: Observation, cut: number, signal: AbortSignal): ContextGrowth {
   let compact = -1; let tool = -1
   let route: string | undefined
   let comparable = false
@@ -55,12 +57,10 @@ export function contextGrowth(registry: Pick<SessionProjectionRegistry, 'restore
   }
   const cuts = [...new Set([...(compact >= 0 && comparable ? [compact, cut] : []), ...(tool > 0 ? [tool - 1, tool] : [])])].sort((a, b) => a - b)
   const measured = new Map<number, number>()
-  let checkpoint: ProjectionCheckpoint = {}; let start = 0
+  const pressureAt = pressureReplay(registry, observation)
   for (const seq of cuts) {
     signal.throwIfAborted()
-    const restored = registry.restore(checkpoint, observation.events.slice(start, seq + 1), SessionLogOffset(start), observation.header, observation.inheritedEventCount)
-    checkpoint = restored.checkpoint; start = seq + 1
-    const tokens = restored.snapshot.values.contextPressure?.projectedTokens
+    const tokens = pressureAt(seq)?.projectedTokens
     if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0) measured.set(seq, tokens)
   }
   const delta = (fromSeq: number, toSeq: number): ContextDelta | null => {
@@ -72,7 +72,7 @@ export function contextGrowth(registry: Pick<SessionProjectionRegistry, 'restore
 
 /** Read-only observations; no Agent activation, persistence writes, or model calls. */
 export class ContextInspector extends TypertRemoteService {
-  static inject = ['sessionQuery', 'sessions', 'sessionProjections']
+  static inject = ['sessionQuery', 'sessions', 'sessionProjections', ...(splitSessionStore ? ['sessionData'] : [])]
   private readonly lifetime = new AbortController()
   private managerRef?: ContextManager
   constructor(ctx: Context) {
@@ -152,9 +152,12 @@ export class ContextInspector extends TypertRemoteService {
       signal.throwIfAborted()
       if (this.ctx.sessions.get(SessionId(sessionId)) !== session || session.seq !== cut + 1
         || session.requestHeader() !== header || session.requestContext() !== context) return
+      const budgets = this.ctx.get('contextBudget')
+      const sessionBudget = config && budgets?.available(session.id) ? budgets.tokensFor(session.id, config) : undefined
       return { tokens: measurement.totalTokens, logRevision: measurement.logRevision, baseline: measurement.baseline.kind,
         window: typeof window === 'number' && Number.isSafeInteger(window) && window > 0 ? window : null,
-        outputReserve: typeof outputReserve === 'number' && Number.isSafeInteger(outputReserve) && outputReserve >= 0 ? outputReserve : null }
+        outputReserve: typeof outputReserve === 'number' && Number.isSafeInteger(outputReserve) && outputReserve >= 0 ? outputReserve : null,
+        ...(sessionBudget === undefined ? {} : { sessionBudget }) }
     } catch {
       // Missing route pricing or a disappearing live session makes admission
       // unknown; the read-only historical/projection view remains available.
@@ -189,7 +192,10 @@ export class ContextInspector extends TypertRemoteService {
       // The Host projection is authoritative for the current cut only. A
       // historical cut keeps the event-log fold and omits every current
       // ledger/archive figure instead of passing them off as old values.
+      const tariffs = manager?.prices?.changes
+      const calendars = manager?.prices?.calendars
       const attribution = attributeSession(observation.events.slice(0, cut + 1), {
+        tariffs, calendars,
         ...(query.atSeq !== null || usage === undefined ? {} : { host: { source: 'host-token-usage',
           uncachedInputTokens: usage.uncachedInputTokens, cacheReadTokens: usage.cacheReadTokens,
           cacheWriteTokens: usage.cacheWriteTokens, outputTokens: usage.outputTokens } }),
@@ -217,6 +223,8 @@ export class ContextInspector extends TypertRemoteService {
         maintenanceSuspects: attribution.maintenanceSuspects,
         cacheHitRatio: attribution.cacheHitRatio,
         requests: attribution.requests.map(item => ({ seq: item.seq, time: item.time, turn: item.turn, step: item.step,
+          ...(item.priceTime === undefined ? {} : { priceTime: item.priceTime }),
+          ...(tariffs?.length || calendars?.length ? { referenceCost: estimateRequestReferenceCost(item, true, tariffs, calendars) } : {}),
           settledBy: item.settledBy, routeKnown: item.routeKnown, retry: item.retry, provider: item.provider, model: item.model,
           uncachedInput: item.uncachedInput, cacheRead: item.cacheRead, cacheWrite: item.cacheWrite, output: item.output,
           maintenanceSuspect: item.maintenanceSuspect })),
@@ -285,8 +293,11 @@ export class ContextInspector extends TypertRemoteService {
     try {
       cancel.throwIfAborted()
       const usage = observation.projections?.values.tokenUsage
-      const summary = this.getManager()?.summaryLedger?.stats(query.sessionId)
+      const manager = this.getManager()
+      const summary = manager?.summaryLedger?.stats(query.sessionId)
+      const pricing = manager?.prices?.status()
       const references = {
+        tariffs: manager?.prices?.changes, calendars: manager?.prices?.calendars,
         ...(usage === undefined ? {} : { host: { source: 'host-token-usage',
           uncachedInputTokens: usage.uncachedInputTokens, cacheReadTokens: usage.cacheReadTokens,
           cacheWriteTokens: usage.cacheWriteTokens, outputTokens: usage.outputTokens } }),
@@ -296,12 +307,12 @@ export class ContextInspector extends TypertRemoteService {
       } as const
       if (observation.events.length > MAX_EVENTS) {
         const limited = attributeSession([], references)
-        return { ...estimateSessionCost(limited), sessionId: query.sessionId, sampledAt: Date.now(), status: 'analysis-limit' }
+        return { ...estimateSessionCost(limited), ...(pricing && { pricing }), sessionId: query.sessionId, sampledAt: Date.now(), status: 'analysis-limit' }
       }
       // This endpoint only needs usage metadata. Avoid even inspecting private system-prompt text.
       const attribution = attributeSession(observation.events, references)
       cancel.throwIfAborted()
-      return { ...estimateSessionCost(attribution), sessionId: query.sessionId, sampledAt: Date.now(), status: 'ready' }
+      return { ...estimateSessionCost(attribution), ...(pricing && { pricing }), sessionId: query.sessionId, sampledAt: Date.now(), status: 'ready' }
     } finally { observation[Symbol.dispose]() }
   }
   @Remote('teamUsage')
@@ -377,6 +388,8 @@ export class ContextInspector extends TypertRemoteService {
         const readable = !targetReadFailed && (targetRoster.available || parentRoster?.available === true)
         return empty(readable ? 'not-team' : 'unavailable', targetId)
       }
+      const pricing = this.getManager()?.prices
+      const tariffs = pricing?.changes, calendars = pricing?.calendars
       const rows = await Promise.all(team.members.map(async member => {
         if (member.external) return unavailable(member)
         let observation: SessionObservation
@@ -390,7 +403,7 @@ export class ContextInspector extends TypertRemoteService {
         const stats = this.getManager()?.summaryLedger?.stats(member.id)
         const summary = stats === undefined ? undefined : { source: 'summary-ledger', input: stats.input, output: stats.output,
           cacheRead: stats.cacheRead, cacheWrite: stats.cacheWrite, attempts: stats.attempts, unknownAttempts: stats.unknownAttempts }
-        const attribution = attributeOwnedSession(observation.events, observation.inheritedEventCount, summary)
+        const attribution = attributeOwnedSession(observation.events, observation.inheritedEventCount, summary, tariffs, calendars)
         const compactions = owned.flatMap(event => event.type === 'compaction/start' ? [{ id: event.data.compactionId, startedAt: event.time }] : [])
         const summaryCoverage = resolveSummaryCoverage(compactions, stats)
         const summaryTokens = stats ? stats.input + stats.output : summaryCoverage === 'complete' ? 0 : null
@@ -424,7 +437,7 @@ export class ContextInspector extends TypertRemoteService {
           summaryUnknownAttempts: stats?.unknownAttempts ?? (summaryCoverage === 'complete' ? 0 : null),
           summarySince: stats?.since ?? null, summaryCoverage, maintenanceSuspects,
           totalTokens, tokensPartial, referenceCost: noUsage ? 0 : attribution.cost.total,
-          costPartial: !noUsage && (attribution.cost.partial || attribution.cost.total === null || summaryCoverage !== 'complete' || (stats?.attempts ?? 0) > 0),
+          costPartial: !noUsage && (attribution.cost.partial || attribution.cost.total === null || summaryCoverage !== 'complete'),
         } satisfies TeamUsageMemberReadout
       }))
       const aggregate = aggregateTeamUsage(rows.map(row => ({ status: row.status, totalTokens: row.totalTokens,

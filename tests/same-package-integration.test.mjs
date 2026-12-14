@@ -134,6 +134,92 @@ const BASIC = '@deepseek-ai/dsh-compaction-basic'
 const ENGINE = '@missher/dsh-context-manager/engine'
 const MANAGER = '@missher/dsh-context-manager'
 
+for (const [lower, higher, history] of [[262_144, 512_000, 310_000], [128_000, 384_000, 310_000], [512_000, 768_000, 600_000], [null, 'max', 850_000]]) {
+  const name = higher === 'max' ? 'session budgets distinguish Auto from Max on the actual request path'
+    : `session budgets distinguish ${Math.round(lower / 1000)}K from ${higher / 1000}K on the actual request path`
+  test(name, { skip, timeout: 60_000 }, async () => {
+    const preparedRoot = process.env.DSH_CONTEXT_PREPARED_ROOT?.trim()
+    if (!preparedRoot) return runColdStartLoaderTest(name,
+      { basicAuto: false, nativeExecutor: true, managerPolicy: { enabled: true, idleEnabled: false, triggerPercent: 80, toolResultsMode: 'off' } }, 45_000)
+    const host = await makeHost({ preparedRoot })
+    const handles = []
+    try {
+      const manager = managerFor(host)
+      const llm = entryContext(host, 'llm').llm
+      const adapter = syntheticCompactionAdapter(host, { window: 1_000_000, toolName: null })
+      llm.registerAdapter(['synthetic-no-call'], adapter)
+      llm.registerAdapter(['another-budget-provider'], syntheticCompactionAdapter(host, { window: 262144, toolName: null }))
+      const meter = entryContext(host, 'token-meter').tokenMeter
+      const { createUserMessage } = host.modules['@deepseek-ai/dsh-llm']
+      const { agent: low, ...lowHandle } = await createAgent(host, 'budget-low', {
+        seed: oversizedHistoryAt(host, history, 'budget-low-seed', 5), maxTokens: 16000,
+      })
+      handles.push({ agent: low, ...lowHandle })
+      const highHandle = await createAgent(host, 'budget-high', {
+        seed: oversizedHistoryAt(host, history, 'budget-high-seed', 5), maxTokens: 16000,
+      })
+      handles.push(highHandle)
+      const high = highHandle.agent
+      const managerContext = entryContext(host, 'context-manager')
+      await waitFor(() => manager.cooperationReadout(low).requestPressure === 'context' && managerContext.get('contextBudget'),
+        'session budget service and request sidecar are not active')
+      const service = managerContext.get('contextBudget')
+      const signal = new AbortController().signal
+      const route = agent => ({ sessionId: String(agent.id), provider: 'synthetic-no-call', model: 'synthetic-no-call' })
+      const initial = await service.configure(route(high), signal)
+      assert.equal(initial.selected, null)
+      assert.deepEqual(initial.presets, [128_000, 262_144, 384_000, 512_000, 768_000])
+      assert.equal(initial.automatic, 790_000)
+      assert.equal(initial.supportsMax, true)
+      assert.equal(initial.maximum, 964_000)
+      await assert.rejects(service.configure({ ...route(low), tokens: 1_024_000 }, signal), /档位/)
+      assert.equal(initial.effective, initial.automatic)
+      const differentModel = { ...route(low), model: 'another-model' }
+      const differentProvider = { ...route(low), provider: 'another-budget-provider' }
+      await Promise.all([
+        service.configure({ ...differentModel, tokens: 'max' }, signal),
+        service.configure({ ...differentProvider, tokens: 64_000 }, signal),
+      ])
+      assert.equal((await service.configure(route(low), signal)).selected, null)
+      assert.equal((await service.configure(differentModel, signal)).selected, 'max')
+      assert.equal((await service.configure(differentProvider, signal)).selected, 64_000)
+      await assert.rejects(service.configure({ ...differentProvider, tokens: 262_144 }, signal), /档位/)
+      for (const tokens of initial.presets) {
+        const saved = await service.configure({ ...route(low), tokens }, signal)
+        assert.equal(saved.selected, tokens)
+        assert.equal(saved.effective, tokens)
+        assert.equal(saved.automatic, initial.automatic)
+      }
+      assert.equal((await service.configure({ ...route(low), tokens: lower }, signal)).effective, lower ?? initial.automatic)
+      assert.equal((await service.configure(route(high), signal)).selected, null)
+      assert.equal((await service.configure({ ...route(high), tokens: higher }, signal)).effective, higher === 'max' ? initial.maximum : higher)
+      const sizes = [low, high].map(agent => meter.measure(agent.session).totalTokens)
+      assert(sizes.every(size => size > (lower ?? initial.automatic) && size < (higher === 'max' ? initial.maximum : higher)), String(sizes))
+      for (const [agent, name] of [[high, String(higher)], [low, String(lower)]]) {
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Continue the audit under ' + name }],
+          source: { kind: 'user' } }))
+        await agent.whenIdle()
+        const events = agent.session.snapshotEvents()
+        assert.equal(events.at(-1)?.data.reason.kind, 'completed', JSON.stringify({
+          name, reason: events.at(-1)?.data.reason, order: adapter.order,
+          steps: events.slice(-10).map(event => event.type), ledger: manager.summaryOperations.records(String(agent.id)),
+        }))
+      }
+      assert.deepEqual(adapter.order, ['main', 'summary-start', 'summary-finish', 'main'])
+      assert.equal(low.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length, 1)
+      assert.equal(high.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length, 0)
+      assert(low.session.snapshotEvents().some(event => event.type === 'user/message'
+        && event.data.content.some(block => block.type === 'text' && block.text.startsWith('synthetic eligible history budget-low-seed'))))
+      assert.equal((await service.configure({ ...route(low), tokens: null }, signal)).selected, null)
+      assert.equal((await service.configure(route(high), signal)).selected, higher)
+      assert.equal((await service.configure(differentModel, signal)).selected, 'max')
+      assert.equal((await service.configure(differentProvider, signal)).selected, 64_000)
+    } finally {
+      await disposeHost(host, handles)
+    }
+  })
+}
+
 test('Host dependency preflight resolves the candidate and Host to identical versioned package paths before creating a Host', {
   skip: enabled ? false : 'Host integration was not requested',
 }, () => {
@@ -192,7 +278,7 @@ function registryFor(host) {
   return entryContext(host, 'agent-presets').agentPresets
 }
 
-function serviceRows(storageRoot, { conflictingOwner = false, basicAuto } = {}) {
+function serviceRows(storageRoot, { conflictingOwner = false, basicAuto, nativeExecutor } = {}) {
   const rows = [
     { id: 'llm', name: '@deepseek-ai/dsh-llm' },
     { id: 'session', name: '@deepseek-ai/dsh-session' },
@@ -224,12 +310,13 @@ function serviceRows(storageRoot, { conflictingOwner = false, basicAuto } = {}) 
       }],
     } },
   ]
+  if (nativeExecutor) rows.push({ id: 'tool-executor-native', name: '@deepseek-ai/dsh-tool-executor-native' })
   if (conflictingOwner) rows.push({ id: 'context-test-owner', name: '@example/context-test-owner' })
   return rows
 }
 
 async function makeHost({ candidate = true, inspectorFirst = false, delayEngineServices = false,
-  conflictingOwner = false, prepareOnly = false, preparedRoot, managerPolicy, basicAuto } = {}) {
+  conflictingOwner = false, prepareOnly = false, preparedRoot, managerPolicy, basicAuto, nativeExecutor } = {}) {
   const root = preparedRoot ?? await mkdtemp(join(tmpdir(), 'dsh-context-same-package-'))
   const install = join(root, 'install')
   const profile = join(root, 'profile')
@@ -284,7 +371,7 @@ async function makeHost({ candidate = true, inspectorFirst = false, delayEngineS
         }))
       }
     }
-    const allServiceRows = serviceRows(storage, { conflictingOwner, basicAuto })
+    const allServiceRows = serviceRows(storage, { conflictingOwner, basicAuto, nativeExecutor })
     const delayedServiceIds = new Set(['agent', 'agent-loop', 'llm', 'session', 'token-meter'])
     delayedServiceRows.push(...(delayEngineServices ? allServiceRows.filter(row => delayedServiceIds.has(row.id)) : []))
     const initialServiceRows = delayEngineServices
@@ -322,7 +409,11 @@ async function makeHost({ candidate = true, inspectorFirst = false, delayEngineS
     installAnchor: join(install, 'package.json'), cwd: profile, home,
     startedBundles: ['@example/context-fixture'], overlays: [], telemetryDisabledEnv: undefined,
   }
-  const patches = modules['@deepseek-ai/dsh-app-boot'].readProfilePatches('dsh', profileContext)
+  // A host with composition tracking needs the same profile layers as the
+  // real launcher to decide whether a preset can use a registered provider.
+  const boot = modules['@deepseek-ai/dsh-app-boot']
+  const layers = boot.readProfilePatchLayers?.('dsh', profileContext)
+  const patches = layers ? layers.flatMap(layer => layer.patches) : boot.readProfilePatches('dsh', profileContext)
   const configPath = join(install, 'cordis.yml')
 
   const ctx = new modules['@deepseek-ai/cordis'].Context()
@@ -340,6 +431,7 @@ async function makeHost({ candidate = true, inspectorFirst = false, delayEngineS
   ctx.loader.builtins.group = modules['@deepseek-ai/cordis-plugin-group'].default
   let includeEntry
   try {
+    if (layers) boot.applyProfileComposition(profileContext, layers)
     const includeId = await ctx.loader.create({ name: 'cordis:include', config: {
       path: pathToFileURL(configPath).href, patches,
     } })
