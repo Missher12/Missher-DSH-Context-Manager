@@ -162,7 +162,7 @@ export function ContextPage({ form, compatibility, t = settingsText() }: { form:
       <div className={host ? 'cm-detail' : 'cm-detail--loading'}>
         <span className="cm-readiness cm-detail-summary" data-ready={status === 'statusSidecarReady' || status === 'statusAvailable'} role={statusFailed ? 'alert' : 'status'}>{t(status)}</span>
       </div>
-    </div>} diagnostic={host && <Drill title={t('technicalDetails')} className="cm-detail-facts">
+    </div>} diagnostic={host && <Drill title={t('technicalDetails')} caption={<span aria-hidden="true">{t(requestPath ? requestPathStateLabel(requestPath.state) : 'requestPathUnknownState')}</span>} className="cm-detail-facts">
       <dl className="cm-facts">
         <dt>{t('hostVersion')}</dt><dd>{host.hostRuntime?.state === 'available' && host.hostRuntime.version ? host.hostRuntime.version : t('hostVersionUnknown')}</dd>
         <dt>{t('hostCapability')}</dt><dd>{t(host.state === 'supported' ? 'capabilitySupported' : host.state === 'unsupported' ? 'capabilityUnsupported' : 'capabilityUnknown')}</dd>
@@ -279,6 +279,12 @@ function Choice(props: Parameters<typeof Segments>[0] & { hint?: string }) {
   return <div className="cm-row"><Label label={props.label} hint={props.hint}/><Segments {...props}/></div>
 }
 
+function StepMark({ plus = false }: { plus?: boolean }) {
+  return <svg aria-hidden="true" focusable="false" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round">
+    <path d={plus ? 'M4 8h8 M8 4v8' : 'M4 8h8'}/>
+  </svg>
+}
+
 function ContextSwitch({ label, checked, disabled, onChange }: HostSwitchProps) {
   if (HostSwitch) return <HostSwitch label={label} checked={checked} disabled={disabled} onChange={onChange}/>
   // Older compatible Hosts may not expose Switch yet; keep an accessible fallback.
@@ -371,7 +377,7 @@ export function ContextSettings({ form, t = settingsText(), header, diagnostic }
           onClick={() => change(String(defaults[key]))}>{t('resetValue')} · {defaults[key]} {unit}</button>}
       </div>
       <div className="cm-step cm-native-input-wrap">
-        <button type="button" aria-label={t('decrease')+' '+label} disabled={disabled || blocked || number <= min} onClick={() => move(-1)}>−</button>
+        <button type="button" aria-label={t('decrease')+' '+label} disabled={disabled || blocked || number <= min} onClick={() => move(-1)}><StepMark/></button>
         <span><input type="text" inputMode={unit === '%' ? 'decimal' : 'numeric'} id={id} value={value}
           style={{width: Math.max(1, value.length) + 'ch'}} aria-label={name} aria-describedby={id+'-help'}
           aria-invalid={invalidValue || undefined} disabled={disabled || blocked}
@@ -380,13 +386,13 @@ export function ContextSettings({ form, t = settingsText(), header, diagnostic }
               event.preventDefault(); move(event.key === 'ArrowUp' ? 1 : -1)
             }
           }} onChange={event => change(event.currentTarget.value)}/><small>{unit}</small></span>
-        <button type="button" aria-label={t('increase')+' '+label} disabled={disabled || blocked || number >= max} onClick={() => move(1)}>+</button>
+        <button type="button" aria-label={t('increase')+' '+label} disabled={disabled || blocked || number >= max} onClick={() => move(1)}><StepMark plus/></button>
       </div>
     </div>
     if (key === 'idleMinutes') return <>
       {field}
       <div className="cm-row cm-presets"><span className="cm-note">{t('minuteChoices')}</span>
-        <div className="cm-chips">{[5,15,30,60,120].map(n => <button key={n} type="button" disabled={disabled || blocked}
+        <div className="cm-chips" role="group" aria-label={t('minuteChoices')}>{[5,15,30,60,120].map(n => <button key={n} type="button" disabled={disabled || blocked}
           aria-pressed={number === n} aria-label={n+' '+unit} onClick={() => change(String(n))}>{n}</button>)}</div>
       </div>
     </>
@@ -398,6 +404,9 @@ export function ContextSettings({ form, t = settingsText(), header, diagnostic }
       <ContextSwitch label={label} checked={draft[key]} disabled={disabled || blocked} onChange={value => edit({ [key]: value })}/>
     </div>
   const showCustom = customTrigger || !['70','80','85'].includes(draft.triggerPercent)
+  // Relative policy settings only. Actual usage and effective session limits belong in the inspector.
+  const preview = accepted.status === 'ready' && draft.capacityMode === 'percent' &&
+    policy.triggerPercent >= 50 && policy.triggerPercent <= 95 && policy.recentPercent >= 0.1 && policy.recentPercent <= 50
   const automatic = policy.historyMode === 'automatic'
   return <section ref={rootRef} aria-label="上下文压缩设置" className="dsh-context-settings">
     <style data-plugin={STYLE_OWNER} data-plugin-css={`${STYLE_OWNER}/settings`}>{controls + css}</style>
@@ -409,6 +418,13 @@ export function ContextSettings({ form, t = settingsText(), header, diagnostic }
         <fieldset className="cm-fields">
         <section className="cm-group">
           <h3>{t('compressionGroup')}</h3><div className="cm-group-body">
+          {preview && <div className="cm-preview">
+            <div><span>{t('preview')}</span><b>{t('thresholdLabel')} {policy.triggerPercent}% · {t('recentPercentLabel')} {policy.recentPercent}%</b></div>
+            <div className="cm-preview-track" aria-hidden="true">
+              <i style={{width:policy.recentPercent+'%'}}/><i style={{width:(policy.triggerPercent-policy.recentPercent)+'%'}}/>
+            </div>
+            <div className="cm-legend"><span>{t('recentText')}</span><span>{t('otherWithin')}</span><span>{t('aboveTrigger')}</span></div>
+          </div>}
           {toggle('enabled', t('autoLabel'), t('autoHint'))}
           <Choice id="context-manager-triggerPercent" label={t('thresholdLabel')} hint={t('thresholdHint')}
             disabled={disabled} value={showCustom ? 'custom' : draft.triggerPercent}
@@ -434,7 +450,7 @@ export function ContextSettings({ form, t = settingsText(), header, diagnostic }
         </section>
         <section className="cm-group">
           <h3>{t('more')}</h3><div className="cm-group-body">
-          <Drill buttonClass="cm-native-advanced" title={t('advanced')}>
+          <Drill buttonClass="cm-native-advanced" title={t('advanced')} caption={<span aria-hidden="true">{t('advancedCaption')}</span>}>
           <section className="cm-group"><h3>{t('budgetGroup')}</h3><div className="cm-group-body">
           {toggle('prefixDiagnosticsEnabled', t('prefixLabel'), t('prefixHint'), !draft.enabled)}
           {draft.capacityMode === 'percent' && numeric('recentPercent', t('recentPercentLabel'), t('recentPercentHint'), '%', !draft.enabled)}

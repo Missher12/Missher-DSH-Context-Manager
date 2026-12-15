@@ -10,7 +10,8 @@ import { load } from 'js-yaml'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const archive = resolve(process.argv[2] ?? `${root}/missher-dsh-context-manager-${JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version}.tgz`)
 const members = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n').sort()
-const read = name => execFileSync('tar', ['-xOf', archive, `package/${name}`], { encoding: 'utf8' })
+// The UI bundle can exceed the 1 MiB child_process default. Audit the complete member.
+const read = name => execFileSync('tar', ['-xOf', archive, `package/${name}`], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 })
 const manifest = JSON.parse(read('package.json'))
 const compatibility = JSON.parse(read('COMPATIBILITY.json'))
 const inspector = Boolean(manifest.exports?.['./inspector'])

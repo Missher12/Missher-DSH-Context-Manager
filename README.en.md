@@ -1,10 +1,14 @@
 # Missher DSH Context Manager
 
+**Supports the latest DSH (0.3.0-rc.2).** [DSH 0.3.0-rc.2](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2) is an official prerelease.
+
+Version 1.0.15 updates the settings and context inspector. The wait time, unit and stepper symbols are centered. Tests on an Intel Mac running DSH Web covered saving settings, inspecting summaries, compaction and automatic resumption of queued messages. A local model simulator handled requests. Live billing was not tested.
+
 ![Context Manager · 上下文管理（品牌插画）](docs/images/cover-v2.png)
 
 **Quality compaction that keeps long conversations moving.**
 
-[中文](./README.md) · English · [Download / Releases](https://github.com/Missher12/Missher-DSH-Context-Manager/releases) · [Feedback](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
+[中文](./README.md) · English · [Download / Releases](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.15) · [Feedback](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
 
 ![Context overview: capacity, trends, compaction results and summary](./docs/images/context-compaction-overview.png)
 
@@ -54,8 +58,8 @@ Viewing and local checks make no model calls. Generating a summary incurs model 
 
 ## Start in three steps
 
-1. Download a `.tgz` from [Releases](https://github.com/Missher12/Missher-DSH-Context-Manager/releases).
-2. Install and enable it in **DSH's plugin manager**. Let running tasks finish before restarting as prompted.
+1. Download the [1.0.15 installation package](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.0.15/missher-dsh-context-manager-1.0.15.tgz).
+2. Once current tasks finish, install and enable it in the **DSH plugin manager**. Quit DSH normally and reopen it to load the new compaction module.
 3. Adjust the policy in **Settings → Context Manager** and inspect results in the session's **Context** view.
 
 <details>

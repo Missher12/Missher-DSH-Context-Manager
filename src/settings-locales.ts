@@ -5,6 +5,7 @@ export const settingsZh = {
   budgetGroup: '原文与工具预算', summaryGroup: '摘要与修复', timeGroup: '时限与等待',
   dirty: '有未保存的修改', synced: '已与当前配置同步', minuteChoices: '常用时长',
   compressionGroup: '压缩策略',
+  preview: '窗口比例预览', recentText: '近期原文', otherWithin: '阈值内其他内容', aboveTrigger: '阈值外空间', advancedCaption: '预算、摘要与时限',
   idleGroup: '空闲整理',
   intro: '设置压缩时机与保留内容。用量见会话的“上下文”。',
   statusChecking: '正在检查可用功能…',
@@ -128,6 +129,7 @@ export const settingsZh = {
 } as const
 export type SettingsLocaleKey = keyof typeof settingsZh
 export const settingsEn: Record<SettingsLocaleKey, string> = {
+  preview: 'Window proportions', recentText: 'Recent text', otherWithin: 'Other context', aboveTrigger: 'Above threshold', advancedCaption: 'Budgets, summaries and timeouts',
   back: 'Back', more: 'More', customThreshold: 'Custom threshold', decrease: 'Decrease', increase: 'Increase',
   budgetGroup: 'History and tool budgets', summaryGroup: 'Summary and repair', timeGroup: 'Time limits',
   dirty: 'Unsaved changes', synced: 'Settings up to date', minuteChoices: 'Quick durations',
