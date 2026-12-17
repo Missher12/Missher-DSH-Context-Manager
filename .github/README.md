@@ -4,14 +4,16 @@
 
 <p><img src="../docs/images/cover-v2.png" alt="Context Manager · 上下文管理（品牌插画）" width="100%"></p>
 
-<p><strong>已支持最新版 DSH（0.3.0-rc.2）</strong></p>
+<p><strong>已支持最新版 DSH（0.3.0-rc.3），同时兼容 0.3.0-rc.2</strong></p>
 
-<p>DSH 0.3.0-rc.2 是<a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2">官方预发布版</a>。在 Intel Mac 的 DSH Web 中验证了设置、上下文查看、压缩和排队续发。</p>
+<p>DSH 0.3.0-rc.3 是<a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.3">官方预发布版</a>。1.0.16 更新了宿主兼容声明，沿用原有的压缩逻辑、界面和会话数据格式。已在 Intel Mac 上通过两个版本的 DSH Web 验证设置保存、摘要查看、压缩和排队续发。模型请求使用本机模拟服务，未验证真实扣费。</p>
+
+<p>如果最新任务、系统指令或附件太长，且没有可安全压缩的历史，插件会保留任务原文并停止本次请求。可缩短输入、减少附件，或换用上下文窗口更大的模型。</p>
 
 <p>整理较早历史，让长会话带着任务目标继续。</p>
 
 <p>
-  <a href="https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.15"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-1.0.15-4D6BFE?style=flat-square" alt="版本: 1.0.15"></a>
+  <a href="https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.16"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-1.0.16-4D6BFE?style=flat-square" alt="版本: 1.0.16"></a>
   <a href="https://github.com/Missher12/Missher-DSH-Context-Manager"><img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E4%B8%AD%E6%96%87-4D6BFE?style=flat-square" alt="文档: 中文"></a>
   <a href="https://github.com/Missher12/Missher-DSH-Context-Manager/blob/main/LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-6B7280?style=flat-square" alt="许可: MIT"></a>
 </p>
@@ -23,7 +25,7 @@
 ---
 
 <!-- current-source -->
-当前开发源码：**1.0.15** · [分支 `main`](https://github.com/Missher12/Missher-DSH-Context-Manager/tree/main)。安装包以实际 Release 为准。
+当前开发源码：**1.0.16** · [分支 `main`](https://github.com/Missher12/Missher-DSH-Context-Manager/tree/main)。安装包以实际 Release 为准。
 <!-- /current-source -->
 
 ## 功能一览
@@ -37,7 +39,7 @@
 
 ## 快速开始
 
-1. 下载 [1.0.15 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.0.15/missher-dsh-context-manager-1.0.15.tgz)，可在 [Release](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.15) 核对 SHA-256。
+1. 下载 [1.0.16 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.0.16/missher-dsh-context-manager-1.0.16.tgz)，可在 [Release](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.16) 核对 SHA-256。
 2. 等任务完成后，在 DSH **插件 → 添加插件** 中安装并启用。正常退出并重新打开 DSH，确认「上下文管理」显示「自动压缩已就绪」。
 3. 在 **设置 → 上下文管理** 调整策略，在会话 **上下文** 页查看结果。
 
