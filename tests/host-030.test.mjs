@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url'
 // dev dependencies available for the original host and migration tests.
 const host = process.env.DSH_CONTEXT_030_HOST
 test('0.3 host admits the shipped package and replays each pressure cut without writing a Session', {
-  skip: host ? false : 'Set DSH_CONTEXT_030_HOST to the 0.3.0-rc.1, 0.3.0-rc.2 or 0.3.0-rc.3 package directory',
+  skip: host ? false : 'Set DSH_CONTEXT_030_HOST to the 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3 or 0.3.0-rc.4 package directory',
 }, async t => {
   const runtime = createRequire(resolve(host, 'package.json'))
   const fromHost = name => import(pathToFileURL(runtime.resolve(name)).href)
@@ -24,7 +24,7 @@ test('0.3 host admits the shipped package and replays each pressure cut without 
   const { evaluatePluginCompatibility, getDshRuntimeVersion } = await fromHost('@deepseek-ai/dsh-app-boot')
   const installed = JSON.parse(readFileSync(resolve(host, 'package.json')))
   assert.equal(installed.name, '@deepseek-ai/dsh')
-  assert.ok(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3'].includes(installed.version))
+  assert.ok(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4'].includes(installed.version))
   assert.equal(getDshRuntimeVersion(), installed.version)
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)))
   assert.equal(evaluatePluginCompatibility(manifest), undefined)
@@ -32,7 +32,8 @@ test('0.3 host admits the shipped package and replays each pressure cut without 
   assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.1'), undefined)
   assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.2'), undefined)
   assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.3'), undefined)
-  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.4'))
+  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.4'), undefined)
+  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.5'))
   assert.ok(evaluatePluginCompatibility(manifest, {}, '0.3.0'))
   await import(pathToFileURL(resolve(dir, 'lib/index.js')).href)
   const { pressureHistory } = await import(pathToFileURL(resolve(dir, 'lib/inspector.js')).href)
