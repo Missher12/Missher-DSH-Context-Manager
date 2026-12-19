@@ -398,17 +398,22 @@ export class ContextEngine extends BasicCompactionEngine {
       // First discover a viable span against the actual current checkpoint
       // occupancy. Only split G when another legal source span can release its
       // own existing checkpoint; a guessed second segment must not reject A.
-      const firstSelection = engine.select(agent, measure, state, false, aggregateCheckpointBudget, new Set(),
+      // Both budget probes run synchronously against this exact measurement.
+      // Never carry protection or tool pairing across a commit, await or retry.
+      const mapped = engine.selectionNodes(agent, measure)
+      const firstSelection = engine.select(agent, measure, state, false, aggregateCheckpointBudget, mapped,
         aggregateCheckpointBudget, 0)
       if (!firstSelection) throw blockedRequest('没有可安全压缩的历史；最新任务、系统指令或附件本身占用过大。任务原文已保留。')
       const firstPlan = engine.plans.get(agent)
       if (!firstPlan) throw blockedRequest('缺少可核验压缩计划；任务原文已保留。')
-      const mapped = engine.selectionNodes(agent, measure)
-      const spans = selectableWorkingSpans(mapped, firstPlan.retainedTokens)
       // An incremental suffix and its parent span are the same source, never
       // an independent segment that could release a second checkpoint budget.
-      const anotherSpan = spans.filter(span => span.end !== firstSelection.end)
-        .sort((a, b) => b.tokens - a.tokens)[0]
+      let anotherSpan: { tokens: number; checkpointTokens: number } | undefined
+      if (maxSegments > 1 && aggregateCheckpointBudget >= 768) {
+        for (const span of selectableWorkingSpans(mapped, firstPlan.retainedTokens)) {
+          if (span.end !== firstSelection.end && (!anotherSpan || span.tokens > anotherSpan.tokens)) anotherSpan = span
+        }
+      }
       const minGain = Math.min(1024, Math.max(128, measure.totalTokens * 0.005))
       let segmentLimit = maxSegments > 1 && aggregateCheckpointBudget >= 768 && anotherSpan
         && anotherSpan.tokens >= 256 + 128 + minGain ? 2 : 1
@@ -421,7 +426,7 @@ export class ContextEngine extends BasicCompactionEngine {
           Math.max(0, aggregateCheckpointBudget - firstPlan.checkpoints.retained))
         segmentOutputBudget = checkpointOutputBudget(plannedCheckpointBudget, segmentLimit)
       }
-      const selection = engine.select(agent, measure, state, false, segmentOutputBudget, new Set(),
+      const selection = engine.select(agent, measure, state, false, segmentOutputBudget, mapped,
         aggregateCheckpointBudget, 0)
       if (!selection) throw blockedRequest('当前活动摘要预算不足以安全生成 checkpoint；未调用摘要模型，任务原文已保留。')
       state.passes += 1
@@ -526,7 +531,7 @@ export class ContextEngine extends BasicCompactionEngine {
           if ((plan.completionTargetCertain || customTarget) && pressure + plan.resumeHeadroom <= plan.completionTarget) break
           if (!plan.completionTargetCertain && !customTarget) break
           let next: { start: SessionSeq; end: SessionSeq } | undefined
-          try { next = this.select(agent, after, state, false, summaryBudget, excludedSeqs,
+          try { next = this.select(agent, after, state, false, summaryBudget, this.selectionNodes(agent, after, excludedSeqs),
             this.summaryCap(state.policy, state.budget.window), 0) }
           catch { break }
           if (!next) break
@@ -920,12 +925,12 @@ export class ContextEngine extends BasicCompactionEngine {
   }
 
   private select(agent: Agent, m: TokenMeasurement, state: Admission, overflow = false,
-    summaryBudget?: number, excludedSeqs?: ReadonlySet<number>,
+    summaryBudget?: number, mapped?: readonly WorkingNode[],
     aggregateCheckpointTokens?: number, reservedCheckpointTokens?: number): { start: SessionSeq; end: SessionSeq } | undefined {
     this.plans.delete(agent)
     this.planDiagnostics.delete(agent)
     const candidate = this.planSelection(agent, m, state, this.idlePreflights.has(agent), overflow,
-      summaryBudget, excludedSeqs, aggregateCheckpointTokens, reservedCheckpointTokens)
+      summaryBudget, mapped, aggregateCheckpointTokens, reservedCheckpointTokens)
     if (!candidate) return
     const { plan, reserve } = candidate
     this.plans.set(agent, plan)
@@ -937,26 +942,22 @@ export class ContextEngine extends BasicCompactionEngine {
   }
 
   private planSelection(agent: Agent, m: TokenMeasurement, state: Admission, idle: boolean, overflow = false,
-    summaryBudget = this.summaryCap(state.policy, state.budget.window), excludedSeqs: ReadonlySet<number> = new Set(),
+    summaryBudget = this.summaryCap(state.policy, state.budget.window), mapped: readonly WorkingNode[] = this.selectionNodes(agent, m),
     aggregateCheckpointTokens = this.summaryCap(state.policy, state.budget.window), reservedCheckpointTokens = 0) {
     const session = agent.session
-    const nodes = m.nodes
     const pressureMeasurement = state.requestOverhead
       ? { ...m, totalTokens: m.totalTokens + state.requestOverhead } : m
     const actualSummaryBudget = summaryBudget
-    const mapped = this.selectionNodes(agent, m, excludedSeqs)
     const reserve = this.continuationReserve(agent, pressureMeasurement, state.budget, state.previousPressure, state.growthSamples)
     if (!reserve.sufficient) {
       throw blockedRequest(`续跑增长估算需求 ${reserve.required} Token 已超过触发线下可用余量 ${reserve.limit} Token；未调用摘要模型，任务原文保留。`)
     }
     const resumeHeadroom = reserve.tokens
-    const activeCheckpointTokens = nodes.reduce((sum, node) => {
-      const event = session.eventAt(node.seq)
-      return sum + (event?.type === 'user/message' && event.data.source.kind === 'compact-checkpoint' ? node.tokens : 0)
-    }, 0)
+    // This is the whole surface. The planner counts active checkpoints while
+    // grouping it, including protected and excluded nodes.
     const limits = { total: pressureMeasurement.totalTokens, admission: state.budget.admission, hard: state.budget.hard,
       recentTokens: Math.min(state.budget.recentTokens, Math.floor(state.budget.hard * 0.2)), summaryTokens: actualSummaryBudget, overflow,
-      aggregateCheckpointTokens, activeCheckpointTokens, reservedCheckpointTokens,
+      aggregateCheckpointTokens, reservedCheckpointTokens,
       ...(state.policy.historyMode === 'custom' ? { completionTarget: state.budget.target } : {}) }
     const planning = { ...limits, resumeHeadroom }
     let plan = planWorkingSet(mapped, planning)

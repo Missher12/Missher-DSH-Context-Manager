@@ -75,3 +75,35 @@ test('the packaged working-set planner runs WASM and returns the same ordered se
   assert.deepEqual(planWorkingSet(fractional, fractionalLimits), fallback.planWorkingSet(fractional, fractionalLimits))
   assert.equal(calls, beforeFractional, 'fractional node prices keep the existing floating-point addition order')
 })
+
+test('second-segment spans match the JS fallback at both ABI bounds and across memory growth', async t => {
+  const { selectableWorkingSpans } = await import(bundle.href)
+  const fallback = await withFallback(t)
+  const first = history(64)
+  const saved = selectableWorkingSpans(first, 0)
+  for (const count of [63, 64, 65, 4096, 50000, 50001]) {
+    const nodes = history(count)
+    for (const recent of [0, 1024, Number.MAX_SAFE_INTEGER]) {
+      assert.deepEqual(selectableWorkingSpans(nodes, recent), fallback.selectableWorkingSpans(nodes, recent))
+    }
+  }
+  assert.deepEqual(saved, fallback.selectableWorkingSpans(first, 0), 'returned spans own their data')
+})
+
+test('second-segment scan keeps JS arithmetic and protected tool groups when WASM is unavailable or inexact', async t => {
+  const { selectableWorkingSpans } = await import(bundle.href)
+  const fallback = await withFallback(t)
+  const corrupt = await withFallback(t, true)
+  for (const tokens of [0, 0.125, -1, Number.MAX_SAFE_INTEGER, Infinity, NaN]) {
+    const nodes = history(96)
+    nodes[2].tokens = tokens
+    nodes[23].protected = true
+    nodes[22].checkpoint = true
+    nodes[95].balancedAfter = false
+    for (const recent of [0, 640, 2380]) {
+      const expected = fallback.selectableWorkingSpans(nodes, recent)
+      assert.deepEqual(selectableWorkingSpans(nodes, recent), expected)
+      assert.deepEqual(corrupt.selectableWorkingSpans(nodes, recent), expected)
+    }
+  }
+})

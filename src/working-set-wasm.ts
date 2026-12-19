@@ -40,7 +40,7 @@ export function prepareWasmLayout(nodes: readonly WorkingNode[]): ((recentBudget
     let offset = 0
     for (const node of nodes) {
       // All subset sums must be exact so subtraction gives the same totals as the fallback.
-      if (!Number.isSafeInteger(node.tokens)) return null
+      if (!Number.isSafeInteger(node.tokens) || node.tokens < 0) return null
       records[offset++] = node.tokens
       records[offset++] = (node.protected ? 1 : 0) | (node.balancedBefore ? 2 : 0)
         | (node.balancedAfter ? 4 : 0) | (node.checkpoint ? 8 : 0)

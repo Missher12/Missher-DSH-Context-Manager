@@ -2,7 +2,7 @@
 
 **Supports DSH prerelease [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4), and retains support for 0.3.0-rc.3 and rc.2.**
 
-Version 1.0.17 updates the host compatibility declarations. Compaction logic, the interface and stored session formats are unchanged. The plugin loaded and its inspector became ready on isolated Intel Mac desktop hosts running rc.3 and rc.4. No live model was used.
+Version 1.0.18 reduces repeated scans when planning compaction in long sessions. It reuses the existing Rust/WASM module to identify candidate spans. The compaction policy, interface and stored session formats are unchanged.
 
 If the latest task, system instructions or attachments are too large and no history can be safely compacted, the plugin keeps the original task and stops the request. Shorten the input, reduce attachments or choose a model with a larger context window.
 
@@ -10,7 +10,7 @@ If the latest task, system instructions or attachments are too large and no hist
 
 **Quality compaction that keeps long conversations moving.**
 
-[中文](./README.md) · English · [Download / Releases](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.17) · [Feedback](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
+[中文](./README.md) · English · [Download / Releases](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.18) · [Feedback](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
 
 ![Context overview: capacity, trends, compaction results and summary](./docs/images/context-compaction-overview.png)
 
@@ -60,7 +60,7 @@ Viewing and local checks make no model calls. Generating a summary incurs model 
 
 ## Start in three steps
 
-1. Download the [1.0.17 installation package](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.0.17/missher-dsh-context-manager-1.0.17.tgz).
+1. Download the [1.0.18 installation package](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.0.18/missher-dsh-context-manager-1.0.18.tgz).
 2. Once current tasks finish, install and enable it in the **DSH plugin manager**. Quit DSH normally and reopen it to load the new compaction module.
 3. Adjust the policy in **Settings → Context Manager** and inspect results in the session's **Context** view.
 

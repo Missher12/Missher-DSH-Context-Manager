@@ -163,6 +163,17 @@ function spansAfterTail(groups: readonly Group[], recentTokens: number) {
 /** Legal contiguous source spans after applying the same fixed groups and recent-tail preference as the planner. */
 export function selectableWorkingSpans(nodes: readonly WorkingNode[], recentTokens: number) {
   if (!Number.isFinite(recentTokens) || recentTokens < 0) return []
+  // The second-segment check uses the same balanced groups as the planner.
+  // Materialize positions now, before a later call can reuse WASM memory.
+  const records = prepareWasmLayout(nodes)?.(recentTokens)
+  if (records) {
+    const result = []
+    for (let i = HEADER_FIELDS; i < records.length; i += SPAN_FIELDS) {
+      result.push({ start: nodes[records[i]!]!.seq, end: nodes[records[i + 1]!]!.seq,
+        tokens: records[i + 2]!, checkpointTokens: records[i + 3]! })
+    }
+    return result
+  }
   const groups = groupNodes(nodes)
   const { spans } = spansAfterTail(groups, recentTokens)
   return spans.map(span => ({
