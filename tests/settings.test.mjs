@@ -242,21 +242,46 @@ const primitivesScope = { module: { exports: {} }, require: name => name === 'ka
 for (const name of ['window', 'document', 'Node']) Object.defineProperty(primitivesScope, name, { get: () => name === 'Node' ? globalThis.window?.Node : globalThis[name] })
 primitivesScope.getComputedStyle = element => globalThis.window.getComputedStyle(element)
 vm.runInNewContext(primitivesBuild.outputFiles.find(file => file.path.endsWith('.cjs')).text, primitivesScope)
+const loadDependency = name => name === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesScope.module.exports : require(name)
 let client
 const clientScope = {
   AbortController, setTimeout: (callback, delay) => setTimeout(callback, delay), clearTimeout: timer => clearTimeout(timer),
-  window: { __ModuleLoader__: { load: module => { client = module.factory(name =>
-    name === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesScope.module.exports : require(name)) } } },
+  window: { __ModuleLoader__: { load: module => { client = module.factory(loadDependency) } } },
 }
 Object.defineProperty(clientScope, 'Node', { get: () => globalThis.window?.Node })
 Object.defineProperty(clientScope, 'document', { get: () => globalThis.document })
-vm.runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), clientScope)
+const browserCode = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+vm.runInNewContext(browserCode, clientScope)
+
+test('client preserves the host validation language when the module loads', () => {
+  const localeError = () => '宿主错误提示'
+  const host = { localeError }
+  vm.runInNewContext(browserCode, { __zod_globalConfig: host, AbortController, setTimeout, clearTimeout,
+    window: { __ModuleLoader__: { load: module => module.factory(loadDependency) } } })
+  assert.equal(host.localeError, localeError)
+})
 
 test('client registers the native conversation tab after trajectory and binds its actual Session', async () => {
   const slots = []
   const bindings = []; const directories = []; const projectionFaces = []; const pulse = {}; const usagePulse = {}; const directory = {}; const disposers = []
   const ctx = { locale: { register: () => () => {}, bind: () => key => key === 'title' ? '上下文' : key, getLocale: () => ({ active: 'zh' }) }, configForms: { get: () => ({}), whileServed: (_ns, callback) => callback() },
-    remote: { $mount: async () => () => {}, contextInspector: {} },
+    remote: { $mount: async ({ descriptors }) => {
+      assert.equal(descriptors.length, TYPERT.invocations.length)
+      for (const descriptor of descriptors) {
+        const server = TYPERT.invocations.find(row => row.id === descriptor.id)
+        for (const pick of [row => row.parameters[0].codec, row => row.result]) {
+          const browserSchema = pick(descriptor).create(), serverSchema = pick(server).create()
+          for (const sample of [null, {}, { sessionId: 'visible-session' }, { sessionId: false }]) {
+            const result = schema => {
+              const parsed = schema.safeParse(sample)
+              return JSON.stringify(parsed.success ? parsed.data : parsed.error.issues)
+            }
+            assert.equal(result(browserSchema), result(serverSchema), descriptor.method)
+          }
+        }
+      }
+      return () => {}
+    }, contextInspector: {} },
     sessions: { binding: id => { bindings.push(id); return { session: { projections: { faceOf: key => {
       projectionFaces.push(key)
       assert.ok(key === 'contextPressure' || key === 'tokenUsage' || key === 'contextManagerDiagnostics', `unexpected projection ${key}`)
@@ -800,6 +825,23 @@ test('compact price indicator reads before opening, refreshes and isolates retri
     await flush()
     assert.equal(reads.length, readsWhenClosed + 2, 'opening details reuses the latest read')
     assert.match(document.querySelector('.cmi-price-totals').textContent, /其中压缩摘要¥0\.05/)
+    const refreshCost = async value => {
+      await act(async () => { usageRevision++; usageListeners.forEach(callback => callback()) })
+      await flush(280)
+      await act(async () => reads.at(-1).resolve(value))
+      await flush()
+    }
+    const empty = emptySessionUsage('next-session')
+    await refreshCost(empty)
+    assert.match(trigger().textContent, /—/, 'unknown usage alone does not prove a zero bill')
+    await refreshCost({ ...empty, total: 0, zeroReason: 'no-request' })
+    assert.equal(document.querySelector('.cmi-usage-total strong').textContent, '¥0.00')
+    assert.match(document.querySelector('[role="dialog"]').textContent, /未发起请求/)
+    await refreshCost({ ...empty, hasRecords:true, total:0, settledAttempts:1, zeroReason:'invalid-tools',
+      requestTokensPartial:true, partial:true, issues:['missing-usage'] })
+    assert.equal(document.querySelector('.cmi-usage-total strong').textContent, '约 ¥0.00')
+    assert.match(document.querySelector('[role="dialog"]').textContent, /工具参数被拒，未返回用量/)
+    assert.equal(document.querySelector('.cmi-price-totals'), null, 'never imply a zero provider receipt')
     await act(async () => document.getElementById('outside').dispatchEvent(new window.Event('pointerdown', { bubbles: true })))
     assert.equal(document.querySelector('[role="dialog"]'), null)
     await act(async () => { snapshot = { current: { provider: 'deepseek-account', model: 'future-model' } }; listeners.forEach(cb => cb()) })
@@ -1781,4 +1823,90 @@ test('manual emergency UI requires separate preview and explicit unknown-cost co
   assert.match(document.body.textContent,/mock\/large.*600s.*8,?000|mock\/large.*600s.*8000/)
   await click('确认未知费用风险并额外调用一次');assert.deepEqual(calls,['prepare','execute'])
  }finally{await act(async()=>root.unmount());dom.window.close();delete globalThis.window;delete globalThis.document}
+})
+
+test('inspector reads immediately, coalesces a running stream and releases a pending read on navigation', async t => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' })
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = { status: 'ready', writable: true, revision: 1, value: { policy: defaults } }
+  const form = { subscribe: () => () => {}, getSnapshot: () => state }
+  const listeners = new Set(), reads = []
+  let revision = 0, pending
+  const pulse = { subscribe: cb => { listeners.add(cb); return () => listeners.delete(cb) }, getSnapshot: () => revision }
+  const api = {
+    idleStatus: async () => ({ status: 'off', dueAt: null, message: 'off' }),
+    inspect: async (query, signal) => {
+      reads.push({ signal, revision, session: query.sessionId })
+      if (reads.length === 2) await new Promise(resolve => { pending = resolve })
+      return { ...query, cursor: 1, cutSeq: 1, sampledAt: 1000, historical: false, pressure: null,
+        official: null, usage: null, model: null, parts: [], rows: [], total: 0, pageSize: 50, activeCount: 0,
+        archivedCount: 0, requests: [], requestCount: 0, pressureHistory: [], compactions: [] }
+    },
+  }
+  const root = createRoot(document.getElementById('root'))
+  const render = target => act(async () => root.render(React.createElement(client.ContextInspectorView, { target, form, api, pulse })))
+  const tick = () => act(async () => { revision++; listeners.forEach(cb => cb()); t.mock.timers.tick(50) })
+  try {
+    await render('a')
+    assert.equal(reads.length, 1, 'first paint must not wait for the search debounce')
+    for (let i = 0; i < 18; i++) await tick()
+    assert.equal(reads.length, 2, 'pending read is not starved or fanned out by projection updates')
+    assert.ok(reads[1].revision <= 6)
+    await act(async () => pending())
+    await act(async () => t.mock.timers.tick(250))
+    assert.equal(reads.length, 3)
+    assert.equal(reads[2].revision, 18, 'one trailing read observes the latest revision')
+    await tick()
+    await render('b')
+    assert.ok(reads[2].signal.aborted)
+    assert.equal(reads[3].session, 'b')
+    await act(async () => t.mock.timers.tick(600))
+    assert.equal(reads.length, 4)
+  } finally {
+    await act(async () => root.unmount())
+    assert.equal(listeners.size, 0)
+    dom.window.close()
+    delete globalThis.window
+    delete globalThis.document
+  }
+})
+
+test('continuous usage pulses cannot repeatedly cancel the first usable cost during a slow read', async t => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' })
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const root = createRoot(document.getElementById('root'))
+  const listeners = new Set(), reads = []
+  let revision = 0
+  const model = { current: { provider: 'deepseek-official', model: 'deepseek-flash' } }
+  const directory = { subscribe: () => () => {}, getSnapshot: () => model }
+  const usagePulse = { subscribe: cb => { listeners.add(cb); return () => listeners.delete(cb) }, getSnapshot: () => revision }
+  const readUsage = signal => new Promise(resolve => reads.push({ resolve, signal }))
+  try {
+    await act(async () => root.render(React.createElement(client.PeakIndicator, { sessionId: 'slow', directory, usagePulse, readUsage })))
+    for (let i = 0; i < 12; i++) {
+      await act(async () => { revision++; listeners.forEach(listener => listener()) })
+      await act(async () => t.mock.timers.tick(125))
+    }
+    assert.equal(reads.length, 2)
+    assert.ok(reads[0].signal.aborted && !reads[1].signal.aborted)
+    await act(async () => reads[1].resolve({ sessionId: 'slow', sampledAt: Date.now(), status: 'ready', hasRecords: true,
+      requestTokens: 500, settledAttempts: 1, retries: 0, summary: null, requestTokensPartial: false, total: 0.15,
+      peak: 0.15, offpeak: 0, partial: false, issues: [] }))
+    assert.match(document.querySelector('.cmi-peak button').textContent, /¥0\.15/)
+    await act(async () => t.mock.timers.tick(241))
+    assert.equal(reads.length, 3, 'coalesced updates still trigger one trailing read')
+  } finally {
+    await act(async () => root.unmount())
+    assert.equal(listeners.size, 0)
+    assert.ok(reads.every(r => r.signal.aborted))
+    dom.window.close()
+    delete globalThis.window
+    delete globalThis.document
+  }
 })

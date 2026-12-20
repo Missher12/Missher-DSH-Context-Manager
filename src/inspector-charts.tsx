@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Button, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { defaultQuery, type ContentRow, type EfficiencyReadout, type FieldTotalReadout, type Inspection, type InspectorApi, type ReductionReadout, type SessionUsageReadout, type TeamUsageMemberReadout, type TeamUsageReadout } from './inspector-types.ts'
 import type { CompactCapacity } from './idle-types.ts'
-import { contextWindow, composition, contextGroups, usageSlices, usageCompleteness, type ContextGroup } from './chart-data.ts'
+import { contextWindow, composition, usageSlices, usageCompleteness, type ContextGroup } from './chart-data.ts'
 import type { InspectorLocaleKey, InspectorText } from './inspector-locales.ts'
 import { capacityPercent, formatPercent, type Policy } from './policy.ts'
 import { compactionRequestRange, postCheckpointRequestRange } from './compaction-usage.ts'
@@ -96,12 +96,19 @@ export function ContextComposition({ data, policy, stale = false, t, onGroup }: 
   </article>
 }
 
-type TrendProps = { data: Inspection; t: InspectorText; onCut: (seq: number) => void }
+type TrendProps = { data: Inspection; t: InspectorText; onCut: (seq: number) => void; onInspect?: (row: ContentRow) => void }
 type CompactionEntry = Inspection['compactions'][number]
 type ComparableCompaction = CompactionEntry & { beforeTokens: number; afterTokens: number }
 const triggerLabel = { idle: 'triggerIdle', pressure: 'triggerPressure', overflow: 'triggerOverflow', manual: 'triggerManual', unknown: 'triggerUnknown' } as const
 const compactionTime = (entry: CompactionEntry) => entry.endedAt ?? entry.startedAt
 const compactionCut = (entry: CompactionEntry) => entry.checkpointSeq ?? entry.endSeq ?? entry.startSeq
+
+function memoryRow(entry: CompactionEntry, cutSeq: number) {
+  const row = entry.checkpoint
+  if (entry.kind !== 'compact' || !entry.applied || row?.category !== 'summary' || row.seq > cutSeq) return
+  if (entry.checkpointSeq !== undefined && row.seq !== entry.checkpointSeq) return
+  return row
+}
 
 function comparable(entry: CompactionEntry): entry is ComparableCompaction {
   return entry.kind === 'compact' && entry.applied && [entry.beforeTokens, entry.afterTokens]
@@ -114,7 +121,7 @@ export function PressureTrend(props: TrendProps) {
   return entries.length ? <CompactionTrend {...props} entries={entries}/> : <OccupancyTrend {...props}/>
 }
 
-function CompactionTrend({ data, entries, t, onCut }: TrendProps & { entries: ComparableCompaction[] }) {
+function CompactionTrend({ data, entries, t, onCut, onInspect }: TrendProps & { entries: ComparableCompaction[] }) {
   const [selection, setSelection] = useState<string | null>(null)
   const selected = entries.find(entry => entry.id === selection) ?? entries[entries.length - 1]!
   const window = contextWindow(data)
@@ -125,6 +132,7 @@ function CompactionTrend({ data, entries, t, onCut }: TrendProps & { entries: Co
   const columns = { gridTemplateColumns: `repeat(${entries.length}, minmax(0,1fr))` }
   const spansDays = new Date(compactionTime(entries[0]!)).toDateString() !== new Date(compactionTime(entries[entries.length - 1]!)).toDateString()
   const cut = compactionCut(selected)
+  const memory = memoryRow(selected, data.cutSeq)
   const delta = selected.beforeTokens - selected.afterTokens
   const percent = capacityPercent(Math.abs(delta), selected.beforeTokens)
   return <article className="cmv-card cmv-trend">
@@ -158,7 +166,10 @@ function CompactionTrend({ data, entries, t, onCut }: TrendProps & { entries: Co
         <span className="cmv-trend-result"><b>{formatTokens(selected.beforeTokens)}</b><span>→</span><b>{formatTokens(selected.afterTokens)}</b></span>
         <span className="cmv-trend-delta">{t(delta >= 0 ? 'reduced' : 'increased')} {formatTokens(Math.abs(delta))}{percent !== null && <> · {percent.toFixed(1)}%</>}</span>
       </div>
-      {cut !== undefined && cut >= 0 && !data.historical && <Button size="sm" variant="ghost" onClick={() => onCut(cut)}>{t('trendInspectCut')}</Button>}
+      <div className="cmv-trend-actions">
+        {memory && onInspect && <Button size="sm" variant="ghost" onClick={() => onInspect(memory)}>{t('openMemory')} · #{memory.seq}</Button>}
+        {cut !== undefined && cut >= 0 && !data.historical && <Button size="sm" variant="ghost" onClick={() => onCut(cut)}>{t('trendInspectCut')}</Button>}
+      </div>
     </div>
   </article>
 }
@@ -295,9 +306,41 @@ function CompactionUsageDetails({ entry, data, t }: { entry: CompactionEntry; da
     </div></Drill>}
   </div>
 }
+// Only link snapshots that the inspector can resolve at this session cut.
+// Opening a block reuses the full, paginated summary reader and its source links.
+function MemoryBlocks({ data, t, onInspect }: { data: Inspection; t: InspectorText; onInspect: (row: ContentRow) => void }) {
+  const [expanded, setExpanded] = useState(false)
+  const rows = new Map<string, { row: ContentRow; time: number }>()
+  for (const entry of data.compactions) {
+    const row = memoryRow(entry, data.cutSeq)
+    if (row) rows.set(row.id, { row, time: compactionTime(entry) })
+  }
+  const blocks = Array.from(rows.values()).sort((a, b) => b.row.seq - a.row.seq)
+  if (!blocks.length) return null
+  const grid = (items: typeof blocks) => <div className="cmv-memory-grid">{items.map(({ row, time }) =>
+    <button key={row.id} type="button" className="cmv-memory-block" data-checkpoint={row.seq}
+      aria-label={`${t('openMemory')} · ${t('record')} ${row.seq} · ${recordTime(time)} · ${exactTokens(row.tokens)} Token`}
+      onClick={() => onInspect(row)}>
+      <svg aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round">
+        <path d="M2 6 10 2 18 6 10 10Z M2 10l8 4 8-4 M2 14l8 4 8-4"/>
+      </svg>
+      <span><strong>{t('record')} {row.seq}</strong><time dateTime={dateTime(time)}>{recordTime(time)}</time></span>
+      <span className="cmv-memory-size">{formatTokens(row.tokens)} Token</span><i aria-hidden="true"/>
+    </button>
+  )}</div>
+  return <section className="cmv-memory" aria-label={t('memoryBlocks')}>
+    <div className="cmv-heading"><h3>{t('memoryBlocks')}</h3>
+      {blocks.length > 3 && <Drill title={t('allMemoryBlocks') + ' · ' + blocks.length} open={expanded} onChange={setExpanded}>
+        {expanded && grid(blocks)}
+      </Drill>}
+    </div>
+    {grid(blocks.slice(0, 3))}
+  </section>
+}
+
 /** A failed attempt or tool cleanup must not hide the last applied summary. */
 export function CompactionChart({ data, t, onRecord, onInspect }: { data: Inspection; t: InspectorText; onRecord: () => void; onInspect?: (row: ContentRow) => void }) {
-  const entry = data.compactions.findLast(item => item.kind === 'compact' && item.applied && item.checkpoint)
+  const entry = data.compactions.findLast(item => memoryRow(item, data.cutSeq))
   const latestAttempt = data.compactions.at(-1)
   const known = entry?.applied && entry.beforeTokens !== undefined && entry.afterTokens !== undefined
   const window = entry?.beforeTokens && entry.beforeTokens > 0 ? entry.beforeTokens : null
@@ -322,6 +365,7 @@ export function CompactionChart({ data, t, onRecord, onInspect }: { data: Inspec
     </>}
     {latestAttempt && latestAttempt.id !== entry?.id && <p className="cmv-muted cmv-latest-attempt" role="status">{t('latestAttempt')} · {t(entryStatus(latestAttempt))}{latestAttempt.modelCallStatus === 'not_dispatched' ? ` · ${t('notDispatched')}` : ''}</p>}
     <div className="cmv-compaction-actions">{entry?.checkpoint && onInspect && <Button size="sm" variant="primary" onClick={() => entry.checkpoint && onInspect(entry.checkpoint)}>{t('viewSummarySources')}</Button>}<Button size="sm" variant="outline" onClick={onRecord}>{t('recordDetails')}</Button><span className="cmv-muted cmv-actions-note">{t('summaryReadHint')}</span></div>
+    {onInspect && <MemoryBlocks key={JSON.stringify([data.sessionId, data.historical ? data.cutSeq : null])} data={data} t={t} onInspect={onInspect}/>}
   </article>
 }
 
@@ -590,6 +634,8 @@ export function UsageComposition({ data, t, api, target, renderMemberContent }: 
     return () => controller.abort()
   }, [api, data.historical, data.cutSeq, data.requestCount, mode, target])
   const cost = mode === 'session' && usage !== null && usage.target === target && !data.historical ? usage.value : null
+  const zeroFee = cost?.zeroReason === 'no-request' ? '¥0.00 · ' + t('noFeeRequest')
+    : cost?.zeroReason === 'invalid-tools' ? '≈ ¥0.00 · ' + t('toolsRefused') : null
   const summary = data.historical ? undefined : data.summaryUsage
   const summaryUnknown = summary !== undefined && summary.unknownAttempts > 0
   const summaryTotal = summary ? summary.input + summary.output : null
@@ -658,7 +704,7 @@ export function UsageComposition({ data, t, api, target, renderMemberContent }: 
       : t('noSummaryUsage')}</p>}
     <div className="cmv-usage-footer">
       <span><Tooltip label={t('maintenanceHint')}><span tabIndex={0}>{t('maintenanceUsage')} {maintenanceValue === null ? '—' : `${maintenanceUnknown ? '≥ ' : '≈ '}${formatTokens(maintenanceValue)} Token`}</span></Tooltip></span>
-      <span>{t('cost')} {cost && cost.total !== null ? `${cost.partial ? '≥ ' : ''}${money(cost.total)}` : `— · ${t('costUnknown')}`}{cost && cost.total !== null && cost.partial ? ` · ${t('costPartial')}` : ''}</span>
+      <span>{t('cost')} {zeroFee ?? (cost && cost.total !== null ? `${cost.tokenHub != null ? '≈ ' : cost.partial ? '≥ ' : ''}${money(cost.total)}` : `— · ${t('costUnknown')}`)}{!zeroFee && cost && cost.total !== null && cost.partial ? ` · ${t('costPartial')}` : ''}{cost?.branchOnly && ` · ${t('branchFee')}`}{cost?.tokenHub != null && ` · ${t('hubReference')}`}</span>
     </div>
     </>}
   </article>

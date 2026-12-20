@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { settleIdleAttempt } from './fixtures/idle-settlement.mjs'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { setImmediate as immediate } from 'node:timers/promises'
@@ -214,14 +215,15 @@ test('repair: cancellation during the summary stream never commits and late usag
   } finally { await ctx.fiber.dispose() }
 })
 
-test('repair: idle path applies the deterministic wrap once inside maintenance', { timeout: 8000 }, async t => {
+test('repair: idle path applies the deterministic wrap once inside maintenance', { timeout: 30000 }, async t => {
   const { ctx, adapter, agent } = await fixture({}, {}, history(28000))
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
   try {
     agent.followup(message()); await agent.whenIdle()
     await drainUntil(() => ctx.contextManager.idleStatus(agent.id).status === 'scheduled')
-    t.mock.timers.tick(900000)
-    await drainUntil(() => ctx.contextManager.idleStatus(agent.id).status === 'completed')
+    const record = await settleIdleAttempt(t, ctx, agent, 900000)
+    assert.equal(record.status, 'completed', record.reasonCode)
+    assert.equal(ctx.contextManager.idleStatus(agent.id).status, 'completed')
     assert.deepEqual(adapter.order, ['main', 'summary-start'])
     assert.equal(adapter.repairs.length, 0)
     assert.equal(commits(agent), 1)

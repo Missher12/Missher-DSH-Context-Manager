@@ -47,16 +47,16 @@ export function foldDiagnostics(previous: State, event: SessionEvent): State {
     const pending = state.pending
     state = { ...state, pending: null }
     // Match the contractual adjacent replacement, including reversed seq endpoints.
-    if (event.seq === pending.seq + 1 && event.type === 'user/message' && event.surfaceOp !== 'append'
+    const prune = state.view.compactions.find(entry => entry.id === pending.id)?.kind === 'prune'
+    if (event.seq === pending.seq + 1 && (event.type === 'user/message' || (prune && event.type === 'tool/result'))
+      && typeof event.surfaceOp === 'object'
       && event.surfaceOp.startSeq === pending.start && event.surfaceOp.endSeq === pending.end) {
-      const source = event.data.source
-      const checkpointSeq = isCompactCheckpointSource(source) && source.compactionId === pending.id ? event.seq : undefined
-      state = update(state, pending.id, { applied: true, afterTokens: estimateMessage(event.data),
-        ...(checkpointSeq === undefined ? {} : { checkpointSeq }) })
-      if (state.view.compactions.find(entry => entry.id === pending.id)?.kind === 'prune') {
-        state = update(state, pending.id, { status: 'completed', endedAt: event.time, endSeq: event.seq })
-      }
-    } else if (state.view.compactions.find(entry => entry.id === pending.id)?.kind === 'prune') {
+      const message = event.type === 'user/message' ? event.data : event.data.message
+      const source = message.source
+      state = update(state, pending.id, { applied: true, afterTokens: estimateMessage(message),
+        ...(prune ? { status: 'completed', endedAt: event.time, endSeq: event.seq }
+          : isCompactCheckpointSource(source) && source.compactionId === pending.id ? { checkpointSeq: event.seq } : {}) })
+    } else if (prune) {
       state = update(state, pending.id, { status: 'unapplied', endedAt: event.time, endSeq: event.seq })
     }
   }
@@ -119,5 +119,5 @@ export const diagnosticsProjection = {
   init: (): State => ({ view: { request: null, tools: { count: 0, top: [] }, requests: [], compactions: [] }, pending: null }),
   apply: foldDiagnostics,
   wire: { viewSchema, view: (state: State) => state.view },
-  stateVersion: 2,
+  stateVersion: 3,
 } satisfies ProjectionDefinition<'contextManagerDiagnostics', State>

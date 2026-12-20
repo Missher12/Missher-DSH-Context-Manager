@@ -33,6 +33,7 @@
  */
 
 import fs from 'node:fs'
+import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
@@ -63,7 +64,6 @@ const MAX_ROW_BYTES = 16 * 1024
  */
 const MAX_RECONCILE_FILES = 4096
 const SHA = /^[a-f0-9]{64}$/u
-const BLOB_NAME = /^[a-f0-9]{64}\.txt$/u
 const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0
 
 /** One archived original: immutable content facts. */
@@ -185,65 +185,71 @@ function blobPath(root: string, contentId: string): string {
  * before any bytes are loaded. A torn final row (a process killed mid-append)
  * is reported instead of guessed, and the next append overwrites it.
  */
-function scanManifest(path: string, maxRows: number): { rows: unknown[]; tornBytes: number } {
+function scanManifest(path: string, maxRows: number) {
   let fd: number
   try { fd = fs.openSync(path, fs.constants.O_RDONLY | NO_FOLLOW) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { rows: [], tornBytes: 0 }
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { rows: [], tornBytes: 0, size: 0 }
     throw error
   }
   try {
     const stat = fs.fstatSync(fd)
     if (!stat.isFile()) fail('manifest is not a regular file')
     if (stat.size > MAX_MANIFEST_BYTES) fail(`manifest exceeds its ${MAX_MANIFEST_BYTES}-byte limit`)
-    if (stat.size === 0) return { rows: [], tornBytes: 0 }
-    const raw = fs.readFileSync(fd, 'utf8')
+    // Find line boundaries before decoding. A torn multi-byte character would
+    // otherwise become a replacement character with a different byte length.
+    const raw = fs.readFileSync(fd)
+    if (raw.length !== stat.size) fail('manifest changed during read')
+    // Validate complete rows only. A torn tail can end inside a code point,
+    // but a committed owner must never decode as a different session id.
+    if (!isUtf8(raw.subarray(0, raw.lastIndexOf(10) + 1))) fail('manifest is not valid UTF-8')
     const rows: unknown[] = []
-    let tornBytes = 0, offset = 0
+    let offset = 0
     while (offset < raw.length) {
-      const next = raw.indexOf('\n', offset)
-      if (next < 0) { tornBytes = Buffer.byteLength(raw.slice(offset)); break }
-      const line = raw.slice(offset, next)
+      const next = raw.indexOf(10, offset)
+      if (next < 0) break
+      if (next - offset > MAX_ROW_BYTES) fail('manifest row exceeds its size limit')
+      const line = raw.toString('utf8', offset, next)
       offset = next + 1
       if (line.length === 0) continue
-      if (Buffer.byteLength(line) > MAX_ROW_BYTES) fail('manifest row exceeds its size limit')
       let value: unknown
       try { value = JSON.parse(line) } catch { fail('manifest row is not valid JSON') }
       rows.push(value)
       if (rows.length > maxRows) fail('manifest exceeds its row limit')
     }
-    return { rows, tornBytes }
+    return { rows, tornBytes: raw.length - offset, size: raw.length }
   } finally { fs.closeSync(fd) }
 }
 
 /** Append one row at the true end of a manifest and flush it. */
 class Manifest {
   private tornBytes = 0
-  /** Set once this manifest's durable state could not be confirmed again. */
-  private unusable?: string
-  constructor(private readonly path: string, private readonly version: number,
+  private size = 0
+  private remaining = 0
+  constructor(private readonly path: string, private readonly version: number, private readonly maxRows: number,
     /** Reports an uncertain commit so the owning archive can stop publishing. */
-    private readonly onUncertain: (reason: string) => void = () => {}) {}
+    private readonly onUncertain: (reason: string) => void) {}
 
   /**
    * Read the manifest with a hard row limit and remember any torn tail, so the
    * next append repairs it instead of writing past it.
-   * @param maxRows - row ceiling for this manifest.
    * @returns the parsed rows, in file order.
    */
-  open(maxRows: number): unknown[] {
-    const { rows, tornBytes } = scanManifest(this.path, maxRows)
+  open(): unknown[] {
+    const { rows, tornBytes, size } = scanManifest(this.path, this.maxRows)
+    this.size = size
+    this.remaining = this.maxRows - rows.length
     this.tornBytes = tornBytes
     return rows
   }
 
   get torn(): number { return this.tornBytes }
-  /** Why this manifest refuses further appends, once its state is unknown. */
-  get failure(): string | undefined { return this.unusable }
 
   append(row: Record<string, unknown>): void {
-    if (this.unusable !== undefined) fail(`manifest is not usable again: ${this.unusable}`)
-    const line = `${JSON.stringify({ v: this.version, ...row })}\n`
-    if (Buffer.byteLength(line) > MAX_ROW_BYTES) fail('manifest row exceeds its size limit')
+    if (this.remaining <= 0) fail('manifest exceeds its row limit')
+    const bytes = Buffer.from(`${JSON.stringify({ v: this.version, ...row })}\n`)
+    if (bytes.length > MAX_ROW_BYTES) fail('manifest row exceeds its size limit')
+    const at = this.size - this.tornBytes
+    if (at + bytes.length > MAX_MANIFEST_BYTES) fail('manifest exceeds its size limit')
     const fd = fs.openSync(this.path, fs.constants.O_CREAT | fs.constants.O_WRONLY | NO_FOLLOW, 0o600)
     try {
       const size = fs.fstatSync(fd).size
@@ -251,14 +257,12 @@ class Manifest {
       // never append after a torn tail. An O_APPEND handle would append past
       // the tear, so the tear is truncated first and the row written at the
       // resulting end.
-      const at = this.tornBytes > 0 && size >= this.tornBytes ? size - this.tornBytes : size
+      if (size !== this.size) fail('manifest changed since open')
       if (at !== size) fs.ftruncateSync(fd, at)
-      if (at > MAX_MANIFEST_BYTES) fail('manifest exceeds its size limit')
       // A short write is not a commit. The loop keeps asking for the remainder
       // and refuses to call a row durable while any byte is still unwritten: a
       // write that reports no progress at all is a hard failure, because
       // fsync would otherwise bless a truncated line.
-      const bytes = Buffer.from(line, 'utf8')
       let written = 0
       while (written < bytes.length) {
         const count = fs.writeSync(fd, bytes, written, bytes.length - written, at + written)
@@ -266,43 +270,24 @@ class Manifest {
         written += count
       }
       fs.fsyncSync(fd)
+      this.size = at + bytes.length
+      this.remaining--
       this.tornBytes = 0
     } catch (error) {
-      // The commit attempt started and its outcome is unknown: this manifest
-      // must not be written again until a fresh, validated open. A failed
-      // re-read is sticky, because a byte-length sentinel is not a state.
-      const rescanned = this.rescanTorn()
-      if (rescanned === undefined) this.unusable = 'the manifest could not be re-read after a failed commit'
-      else this.tornBytes = rescanned
-      this.onUncertain(rescanned === undefined
-        ? 'manifest state could not be confirmed after a failed commit'
-        : 'a manifest commit failed; its outcome is unknown')
+      // A re-read cannot prove a failed flush durable. Only a newly opened
+      // archive may recover. Never retry or truncate through this handle.
+      this.onUncertain('a manifest commit failed; its outcome is unknown')
       if (error instanceof ArchiveUnavailableError) throw error
       throw new ArchiveUnavailableError(`Context archive: cannot commit a manifest row: ${String(error)}`)
     } finally { fs.closeSync(fd) }
     // The row is only durable once the directory entry that names it is flushed
     // too; a failure here is the same uncertain commit as a failed fsync.
     try { syncDirectory(dirname(this.path)) } catch (error) {
-      this.unusable = 'the directory entry could not be flushed after a manifest row'
-      this.onUncertain(this.unusable)
+      this.onUncertain('the directory entry could not be flushed after a manifest row')
       throw error instanceof ArchiveUnavailableError ? error : new ArchiveUnavailableError(`Context archive: cannot flush the manifest directory: ${String(error)}`)
     }
   }
 
-  /**
-   * Re-read the manifest after a failed append to learn where the durable end
-   * really is.
-   * @returns the torn byte count, or undefined when the manifest could not be
-   * re-read at all — an unconfirmed state that must refuse further appends
-   * instead of guessing a position.
-   */
-  private rescanTorn(): number | undefined {
-    try {
-      return scanManifest(this.path, MAX_MANIFEST_BYTES).tornBytes
-    } catch {
-      return undefined
-    }
-  }
 }
 
 function parseContent(value: unknown): ArchiveContent {
@@ -355,7 +340,16 @@ function parseOutcome(value: unknown): { key: string; outcome: ArchiveOutcome; r
 
 /** Identity of one grant; a call-less grant is its own row, never a wildcard. */
 function grantKey(contentId: string, sessionId: string, callId?: string): string {
-  return `${contentId}\u0000${sessionId}\u0000${callId ?? ''}`
+  return JSON.stringify([contentId, sessionId, callId])
+}
+
+function sameGrant(a: ArchiveOwner, b: ArchiveOwner): boolean {
+  return a.rule === b.rule && a.ruleVersion === b.ruleVersion && a.tool === b.tool
+    && a.shortenedChars === b.shortenedChars && a.complete === b.complete
+}
+
+function recent(owners: ArchiveOwner[], limit: number): ArchiveOwner[] {
+  return limit > 0 ? owners.slice(-Math.ceil(limit)) : []
 }
 
 /**
@@ -366,11 +360,10 @@ function grantKey(contentId: string, sessionId: string, callId?: string): string
 export class TextArchive {
   private readonly contents = new Map<string, ArchiveContent>()
   private readonly owners: ArchiveOwner[] = []
-  private readonly bySession = new Map<string, number[]>()
+  private readonly bySession = new Map<string, ArchiveOwner[]>()
   /** One grant per `(content, session, call)` identity, so a replay stays one reference. */
   private readonly identities = new Map<string, ArchiveOwner>()
-  private readonly outcomes = new Map<string, ArchiveOutcome>()
-  private readonly reasons = new Map<string, string>()
+  private readonly outcomes = new Map<ArchiveOwner, { outcome: ArchiveOutcome; reason?: string }>()
   private totalBytes = 0
   private closed = false
   /**
@@ -392,9 +385,9 @@ export class TextArchive {
 
   private constructor(private readonly root: string, readonly maxTotalBytes: number) {
     const uncertain = (reason: string): void => this.poison(reason)
-    this.content = new Manifest(join(root, 'content.jsonl'), CONTENT_ROW_VERSION, uncertain)
-    this.owner = new Manifest(join(root, 'owners.jsonl'), OWNER_ROW_VERSION, uncertain)
-    this.outcome = new Manifest(join(root, 'outcomes.jsonl'), OUTCOME_ROW_VERSION, uncertain)
+    this.content = new Manifest(join(root, 'content.jsonl'), CONTENT_ROW_VERSION, MAX_CONTENT_ROWS, uncertain)
+    this.owner = new Manifest(join(root, 'owners.jsonl'), OWNER_ROW_VERSION, MAX_OWNER_ROWS, uncertain)
+    this.outcome = new Manifest(join(root, 'outcomes.jsonl'), OUTCOME_ROW_VERSION, MAX_OUTCOME_ROWS, uncertain)
   }
 
   /**
@@ -415,13 +408,10 @@ export class TextArchive {
     const stat = fs.lstatSync(directory)
     if (!stat.isDirectory() || stat.isSymbolicLink()) fail('root must be a real directory')
     const archive = new TextArchive(directory, options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES)
-    const contentRows = archive.content.open(MAX_CONTENT_ROWS)
-    const ownerRows = archive.owner.open(MAX_OWNER_ROWS)
-    const outcomeRows = archive.outcome.open(MAX_OUTCOME_ROWS)
-    for (const row of contentRows) {
+    for (const row of archive.content.open()) {
       const entry = parseContent(row)
       if (!archive.contents.has(entry.contentId)) {
-        archive.contents.set(entry.contentId, entry)
+        archive.contents.set(entry.contentId, Object.freeze(entry))
         archive.totalBytes += entry.bytes
       }
     }
@@ -429,30 +419,20 @@ export class TextArchive {
     // same `(content, session, call)` must not become a second reference after a
     // restart. The first row wins; a row that disagrees with it is counted and
     // reported, never averaged or silently preferred.
-    const identities = new Map<string, ArchiveOwner>()
-    for (const row of ownerRows) {
+    for (const row of archive.owner.open()) {
       const owner = parseOwner(row)
       const key = grantKey(owner.contentId, owner.sessionId, owner.callId)
-      const previous = identities.get(key)
-      if (previous === undefined) { identities.set(key, owner); archive.remember(owner); continue }
+      const previous = archive.identities.get(key)
+      if (previous === undefined) { archive.remember(key, owner); continue }
       archive.duplicateOwnerRows++
-      if (previous.rule !== owner.rule || previous.ruleVersion !== owner.ruleVersion
-        || previous.shortenedChars !== owner.shortenedChars || previous.tool !== owner.tool
-        || previous.complete !== owner.complete) archive.conflictingOwnerRows++
+      if (!sameGrant(previous, owner)) archive.conflictingOwnerRows++
     }
-    for (const row of outcomeRows) {
-      const { key, outcome, reason } = parseOutcome(row)
-      // Last row wins: a reverted reference that was later republished (a
-      // different call reusing the same bytes) keeps the newest truth.
-      archive.outcomes.set(key, outcome)
-      if (reason === undefined) archive.reasons.delete(key)
-      else archive.reasons.set(key, reason)
+    for (const row of archive.outcome.open()) {
+      const { key, ...status } = parseOutcome(row)
+      const owner = archive.identities.get(key)
+      if (owner) archive.outcomes.set(owner, status)
     }
     archive.tornManifestBytes = archive.content.torn + archive.owner.torn + archive.outcome.torn
-    // A manifest that could not be validated must not accept new references.
-    for (const manifest of [archive.content, archive.owner, archive.outcome]) {
-      if (manifest.failure !== undefined) archive.poison(manifest.failure)
-    }
     // Physical space, not the count of successfully indexed rows, is the quota:
     // a blob left behind by a failed content append still occupies the volume.
     archive.reconcileUsage()
@@ -533,12 +513,12 @@ export class TextArchive {
     this.totalBytes = Math.max(this.totalBytes, bytes)
   }
 
-  private remember(entry: ArchiveOwner): void {
-    this.owners.push(entry)
+  private remember(key: string, entry: ArchiveOwner): void {
+    this.owners.push(Object.freeze(entry))
     const list = this.bySession.get(entry.sessionId) ?? []
     if (list.length === 0) this.bySession.set(entry.sessionId, list)
-    list.push(this.owners.length - 1)
-    this.identities.set(grantKey(entry.contentId, entry.sessionId, entry.callId), entry)
+    list.push(entry)
+    this.identities.set(key, entry)
   }
 
   /** Torn manifest bytes observed at open; reported, never guessed. */
@@ -559,17 +539,22 @@ export class TextArchive {
    */
   save(input: ArchiveSaveInput): ArchiveContent {
     this.assertWritable()
-    if (input.sessionId.length === 0 || input.sessionId.length > 200) fail('invalid session identity')
+    // In Unicode mode a valid surrogate pair is one code point outside this range.
+    if (typeof input.text !== 'string' || /[\ud800-\udfff]/u.test(input.text)) fail('original cannot be represented as UTF-8')
     const bytes = Buffer.from(input.text, 'utf8')
     const contentId = createHash('sha256').update(bytes).digest('hex')
-    let entry = this.contents.get(contentId)
+    // Refuse any row a restart would reject, before writing even the blob.
+    const owner = parseOwner({ v: OWNER_ROW_VERSION, contentId, sessionId: input.sessionId, callId: input.callId,
+      tool: input.source.slice(0, 120), rule: input.rule, ruleVersion: input.ruleVersion,
+      shortenedChars: input.shortenedChars, complete: input.complete === true, at: Date.now() })
+    const entry = this.contents.get(contentId)
     // The quota is a deterministic refusal taken before any durable side effect,
     // so it never has to poison the instance.
     if (entry === undefined && this.totalBytes + bytes.byteLength > this.maxTotalBytes) {
       fail(`archive quota of ${this.maxTotalBytes} bytes would be exceeded; new reduction is disabled and the Host result is kept`)
     }
     try {
-      return this.commit(entry, contentId, bytes, input)
+      return this.commit(entry, owner, bytes, input.text.length)
     } catch (error) {
       // An uncertain commit: nothing may be published from this handle again
       // until a validated reopen, because the durable state is unknown.
@@ -579,7 +564,8 @@ export class TextArchive {
   }
 
   /** The durable half of {@link save}: blob, content row, grant row. */
-  private commit(entry: ArchiveContent | undefined, contentId: string, bytes: Buffer, input: ArchiveSaveInput): ArchiveContent {
+  private commit(entry: ArchiveContent | undefined, owner: ArchiveOwner, bytes: Buffer, originalChars: number): ArchiveContent {
+    const { contentId } = owner
     if (entry === undefined) {
       const path = blobPath(this.root, contentId)
       const shard = dirname(path)
@@ -597,9 +583,9 @@ export class TextArchive {
       // if the content row below fails, because nothing here deletes a stored
       // original to win space back.
       this.totalBytes += bytes.byteLength
-      const stored: ArchiveContent = { contentId, bytes: bytes.byteLength, originalChars: input.text.length, createdAt: Date.now() }
+      const stored: ArchiveContent = { contentId, bytes: bytes.byteLength, originalChars, createdAt: Date.now() }
       this.content.append({ ...stored })
-      this.contents.set(contentId, stored)
+      this.contents.set(contentId, Object.freeze(stored))
       entry = stored
     } else {
       // A dedup hit only reuses the bytes, never the previous verification: the
@@ -613,25 +599,18 @@ export class TextArchive {
     // One identity is one grant. A retry of the same `(content, session, call)`
     // is idempotent: it reuses the existing grant instead of appending a second
     // row that a restart would have to collapse again.
-    const identity = grantKey(contentId, input.sessionId, input.callId)
+    const identity = grantKey(contentId, owner.sessionId, owner.callId)
     const existing = this.identities.get(identity)
     if (existing !== undefined) {
-      const conflict = existing.rule !== input.rule || existing.ruleVersion !== input.ruleVersion
-        || existing.shortenedChars !== input.shortenedChars || existing.tool !== input.source.slice(0, 120)
-        || existing.complete !== (input.complete === true)
-      if (conflict) {
+      if (!sameGrant(existing, owner)) {
         // Two different facts for one identity: neither is preferred silently.
         this.conflictingOwnerRows++
         fail('the recorded grant for this identity disagrees with the new facts; the conflicting reference is refused')
       }
       return entry
     }
-    const owner: ArchiveOwner = { contentId, sessionId: input.sessionId, tool: input.source.slice(0, 120),
-      rule: input.rule, ruleVersion: input.ruleVersion, shortenedChars: input.shortenedChars,
-      complete: input.complete === true, at: Date.now(),
-      ...(input.callId === undefined ? {} : { callId: input.callId }) }
     this.owner.append({ ...owner })
-    this.remember(owner)
+    this.remember(identity, owner)
     return entry
   }
 
@@ -684,7 +663,7 @@ export class TextArchive {
 
   /** Every grant for this session over one content id, oldest first. */
   grantsFor(contentId: string, sessionId: string): readonly ArchiveOwner[] {
-    return this.owners.filter(item => item.contentId === contentId && item.sessionId === sessionId)
+    return (this.bySession.get(sessionId) ?? []).filter(item => item.contentId === contentId)
   }
 
   /** Whether this archive holds an original at all, for scope decisions. */
@@ -720,36 +699,32 @@ export class TextArchive {
     // claim a new realised saving while its durable state is unknown. The
     // refusal is silent because this is bookkeeping, never the tool result.
     if (this.closed || this.poisoned !== undefined) return
-    const key = grantKey(contentId, sessionId, callId)
-    if (this.outcomes.get(key) === outcome) return
-    if (!this.contents.has(contentId)) return
+    const owner = this.identities.get(grantKey(contentId, sessionId, callId))
+    if (!owner || !this.contents.has(contentId) || this.outcomes.get(owner)?.outcome === outcome) return
     const bounded = reason === undefined ? undefined : reason.slice(0, 120)
     this.outcome.append({ contentId, sessionId, outcome, ...(callId === undefined ? {} : { callId }),
       ...(bounded === undefined ? {} : { reason: bounded }) })
-    this.outcomes.set(key, outcome)
-    if (bounded === undefined) this.reasons.delete(key)
-    else this.reasons.set(key, bounded)
+    this.outcomes.set(owner, { outcome, ...(bounded === undefined ? {} : { reason: bounded }) })
+  }
+
+  private statusOf(contentId: string, sessionId: string, callId?: string) {
+    const owner = this.identities.get(grantKey(contentId, sessionId, callId))
+    return owner && this.outcomes.get(owner)
   }
 
   /** Durable outcome of one grant, or undefined while it is still pending. */
   outcomeOf(contentId: string, sessionId: string, callId?: string): ArchiveOutcome | undefined {
-    return this.outcomes.get(grantKey(contentId, sessionId, callId))
+    return this.statusOf(contentId, sessionId, callId)?.outcome
   }
 
   /** Reasons recorded for reductions whose short text the Host finally dropped. */
   revertedReason(contentId: string, sessionId: string, callId?: string): string | undefined {
-    return this.reasons.get(grantKey(contentId, sessionId, callId))
+    return this.statusOf(contentId, sessionId, callId)?.reason
   }
 
   /** Grants for one session in insertion order, newest `limit` kept. */
   sessionGrants(sessionId: string, limit: number): readonly ArchiveOwner[] {
-    const indexes = this.bySession.get(sessionId) ?? []
-    const result: ArchiveOwner[] = []
-    for (let index = indexes.length - 1; index >= 0 && result.length < limit; index--) {
-      const owner = this.owners[indexes[index] as number]
-      if (owner) result.push(owner)
-    }
-    return result.reverse()
+    return recent(this.bySession.get(sessionId) ?? [], limit)
   }
 
   /** Grantee session ids that currently reference one content id. */
@@ -767,32 +742,29 @@ export class TextArchive {
    * @param limit - how many recent grants to return.
    */
   summary(sessionId?: string, limit = 32): ArchiveSummary {
-    const relevant = sessionId === undefined ? this.owners : this.owners.filter(item => item.sessionId === sessionId)
+    const relevant = sessionId === undefined ? this.owners : this.bySession.get(sessionId) ?? []
     const seen = new Set<string>()
-    const volume = relevant.reduce<ArchiveVolume>((total, owner) => {
-      const content = this.contents.get(owner.contentId)
-      const first = !seen.has(owner.contentId)
-      if (first) seen.add(owner.contentId)
-      return {
-        originals: total.originals + (first ? 1 : 0),
-        originalChars: total.originalChars + (first ? content?.originalChars ?? 0 : 0),
-        archivedBytes: total.archivedBytes + (first ? content?.bytes ?? 0 : 0),
-      }
-    }, { originals: 0, originalChars: 0, archivedBytes: 0 })
+    const volume = { originals: 0, originalChars: 0, archivedBytes: 0 }
     let pending = 0, reverted = 0
     const published = { references: 0, originalChars: 0, shortenedChars: 0, visibleCharsRemoved: 0 }
     for (const owner of relevant) {
-      const outcome = this.outcomes.get(grantKey(owner.contentId, owner.sessionId, owner.callId))
+      const content = this.contents.get(owner.contentId)
+      if (!seen.has(owner.contentId)) {
+        seen.add(owner.contentId)
+        volume.originals++
+        volume.originalChars += content?.originalChars ?? 0
+        volume.archivedBytes += content?.bytes ?? 0
+      }
+      const outcome = this.outcomes.get(owner)?.outcome
       if (outcome === undefined) { pending++; continue }
       if (outcome === 'reverted') { reverted++; continue }
-      const content = this.contents.get(owner.contentId)
       const originalChars = content?.originalChars ?? 0
       published.references++
       published.originalChars += originalChars
       published.shortenedChars += owner.shortenedChars
       published.visibleCharsRemoved += Math.max(0, originalChars - owner.shortenedChars)
     }
-    return { volume, published, pending, reverted, recent: relevant.slice(-limit).reverse(),
+    return { volume, published, pending, reverted, recent: recent(relevant, limit).reverse(),
       notes: [
         'volume 是已存原文体积，含未发布与已撤回的引用，不能当作已生效精简',
         'published 只统计最终 Host 结果确认保留了短文的引用，重启后仍由耐久成果行重建',
@@ -822,7 +794,7 @@ export class TextArchive {
   } {
     const candidates = this.sessionGrants(sessionId, Math.max(1, options.maxEntries))
     // The entry ceiling itself is a bound worth reporting, not a silent cut.
-    const ceiling = this.sessionGrants(sessionId, options.maxEntries + 1).length > candidates.length
+    const ceiling = (this.bySession.get(sessionId)?.length ?? 0) > candidates.length
     return this.searchOwners(candidates, query, options, ceiling)
   }
 
@@ -905,6 +877,7 @@ export class TextArchive {
       const bytes = fs.readFileSync(fd)
       const digest = createHash('sha256').update(bytes).digest('hex')
       if (digest !== contentId) fail('archived original is corrupt: content hash mismatch')
+      if (!isUtf8(bytes)) fail('archived original is not valid UTF-8')
       return bytes.toString('utf8')
     } finally { fs.closeSync(fd) }
   }

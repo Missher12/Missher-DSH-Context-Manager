@@ -526,3 +526,72 @@ test('real DOM reads four source links on demand in the same panel, cancels old 
     dom.window.close(); delete globalThis.window; delete globalThis.document
   }
 })
+
+test('compression memory blocks read the selected archived checkpoint and its own sources on demand', async t => {
+  const f = fixture()
+  const host = await service(t, f.events)
+  const query = { sessionId: 'read-only', atSeq: null, offset: 0, category: 'all', search: '', sort: 'size', archived: false }
+  const snapshot = await host.api.inspect(query, new AbortController().signal)
+  const reads = []
+  const api = {
+    inspect: async () => snapshot,
+    idleStatus: async () => ({ status: 'off', dueAt: null, message: '' }),
+    content: (input, signal) => { reads.push(input); return host.api.content(input, signal) },
+  }
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' })
+  globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const root = createRoot(document.getElementById('root'))
+  const formState = { revision: 1, value: undefined }
+  const form = { subscribe: () => () => {}, getSnapshot: () => formState }
+  const pulse = { subscribe: () => () => {}, getSnapshot: () => 0 }
+  const cards = () => [...document.querySelectorAll('.cmv-memory-block')]
+  try {
+    await act(async () => root.render(React.createElement(ContextInspectorView, { target: 'read-only', form, api, pulse })))
+    await act(async () => new Promise(resolve => setTimeout(resolve, 230)))
+    assert.deepEqual(cards().map(b => Number(b.dataset.checkpoint)), [f.second, f.first])
+    assert.deepEqual(reads.map(r => r.id), ['event:' + f.second])
+    const old = cards()[1]
+    old.focus()
+    await act(async () => old.click())
+    assert.deepEqual(reads.map(r => r.id), ['event:' + f.second, 'event:' + f.first])
+    assert.equal(reads[1].cutSeq, snapshot.cutSeq)
+    assert.match(document.querySelector('.cmv-checkpoint-reader .cmi-body').textContent, /summary-first/)
+    assert.equal(document.querySelectorAll('.cmv-checkpoint-reader .cmv-summary-source .cmi-content-list > button').length, 4)
+    await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+    assert.equal(document.activeElement, old)
+    await act(async () => cards()[0].click())
+    assert.match(document.querySelector('.cmv-checkpoint-reader .cmi-body').textContent, /summary-second/)
+    assert.doesNotMatch(document.querySelector('.cmv-checkpoint-reader').textContent, /summary-first/)
+  } finally {
+    await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document
+  }
+})
+
+test('compression memory blocks exclude future, uncommitted and mismatched summaries and offer all eligible records', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' })
+  globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const root = createRoot(document.getElementById('root')); const opened = []
+  const row = seq => ({ id: 'c-' + seq, kind: 'compact', startedAt: 1000, status: 'completed', applied: true,
+    checkpointSeq: seq, checkpoint: { ...summaryRow, seq, id: 'event:' + seq } })
+  const render = async (entries, cutSeq) => act(async () => root.render(React.createElement(Pages, {},
+    React.createElement(CompactionChart, { data: { sessionId: 'demo', historical: true, cutSeq, compactions: entries },
+      t: inspectorText('en'), onRecord() {}, onInspect: r => opened.push(r.id) }))))
+  const ids = selector => [...document.querySelectorAll(selector+' .cmv-memory-block')].map(b => Number(b.dataset.checkpoint))
+  try {
+    const invalid = [{...row(1), applied:false}, {...row(2),kind:'prune'}, {...row(3),checkpointSeq:9}, {...row(4),checkpoint:undefined}]
+    const entries = [...invalid, row(7), row(5), row(8), row(9), row(6), {...row(7), id:'same-checkpoint'}]
+    await render(entries,8)
+    assert.deepEqual(ids('.cm-home'), [8,7,6])
+    await act(async () => document.querySelector('.cmv-memory .cm-drill').click())
+    assert.deepEqual(ids('.cm-pages'), [8,7,6,5])
+    await act(async () => document.querySelector('.cm-pages .cmv-memory-block[data-checkpoint="5"]').click())
+    assert.deepEqual(opened,['event:5'])
+    await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', {key:'Escape'})))
+    await render(entries,5)
+    assert.deepEqual(ids('.cm-home'), [5])
+    await render(invalid,4)
+    assert.equal(document.querySelector('.cmv-memory'),null)
+  } finally {
+    await act(async () => root.unmount()); dom.window.close(); delete globalThis.window; delete globalThis.document
+  }
+})

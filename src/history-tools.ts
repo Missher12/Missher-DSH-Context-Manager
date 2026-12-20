@@ -436,8 +436,9 @@ async function search(ctx: Context, input: unknown, exec: ToolRunContext, archiv
         // grants plus the originals it genuinely inherited through a fork. A
         // parent's whole library is never searched, and a lineage that cannot
         // be proven simply contributes no candidates.
-        const own = access.archive.sessionGrants(session.id, 16)
-        const ownCeiling = access.archive.sessionGrants(session.id, 17).length > own.length
+        const sample = access.archive.sessionGrants(session.id, 17)
+        const own = sample.slice(-16)
+        const ownCeiling = sample.length > own.length
         const proof = await inheritedGrants(ctx, exec, access.archive, {})
         const candidates = [...own, ...proof.grants.map(item => item.grant)]
         const found = access.archive.searchOwners(candidates, args.query, { limit, maxEntries: 16, maxChars: 65536 }, ownCeiling)

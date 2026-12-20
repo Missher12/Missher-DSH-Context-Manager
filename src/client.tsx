@@ -1,5 +1,7 @@
 import { Drill, Pages } from './pages.tsx'
 import controls from './controls.css'
+import { config as validationConfig } from 'zod/v4/core'
+import { en as validationEnglish } from 'zod/locales'
 import { useState, useEffect, useRef, useSyncExternalStore, type ComponentType, type ReactNode } from 'react'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { en, zh, type InspectorLocaleKey } from './inspector-locales.ts'
@@ -30,6 +32,10 @@ import type { IdleStatus } from './idle-types.ts'
 import css from './client.css'
 export { ContextInspectorView } from './inspector-view.tsx'
 export { PeakIndicator } from './peak-indicator.tsx'
+
+// The host may already have selected a validation language. Namespace imports
+// in the codecs let the browser build include only the default fallback.
+if (!validationConfig().localeError) validationConfig(validationEnglish())
 
 // RC.2's runtime exports Switch. The checked-in development type package is
 // still RC.1, so keep the narrow verified prop shape local instead of adding a

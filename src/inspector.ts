@@ -1,24 +1,20 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction/checkpoint'
 import { splitSessionStore } from './session-store.ts'
-import { pressureReplay, type Observation } from './pressure-replay.ts'
-import type { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-token-meter/client'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-goal'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { contextGroups } from './chart-data.ts'
-import { pressureHistory } from './pressure-history.ts'
-export { pressureHistory } from './pressure-history.ts'
-import { indexContext, MAX_EVENTS } from './inspector-fold.ts'
-import { attributeSession } from './efficiency.ts'
+import { summaryEvidence } from './summary-receipts.ts'
+import { InspectionCache, projectionVersion, type InspectionCut } from './inspection-cache.ts'
+export { pressureHistory, contextGrowth } from './pressure-history.ts'
+import { MAX_EVENTS } from './inspector-fold.ts'
 import { inspectQuerySchema, contentQuerySchema, sessionUsageQuerySchema, teamUsageQuerySchema } from './inspector-wire.ts'
 import { TEAM_REQUEST_LIMIT } from './inspector-types.ts'
-import type { InspectQuery, Inspection, ContentQuery, ContentPage, ContextDelta, ContextGrowth, AdmissionReadout, EfficiencyReadout, SessionUsageQuery, SessionUsageReadout, TeamUsageQuery, TeamUsageReadout, TeamUsageMemberReadout } from './inspector-types.ts'
-import { estimateSessionCost, estimateRequestReferenceCost } from './session-cost.ts'
+import type { InspectQuery, Inspection, ContentQuery, ContentPage, AdmissionReadout, EfficiencyReadout, SessionUsageQuery, SessionUsageReadout, TeamUsageQuery, TeamUsageReadout, TeamUsageMemberReadout } from './inspector-types.ts'
+import { estimateObservedCost, estimateRequestReferenceCost } from './session-cost.ts'
 import { aggregateTeamUsage, attributeOwnedSession, readTeamRoster, resolveSummaryCoverage, resolveVerifiedTeam, type TeamRoster } from './team-usage.ts'
 import type { IdleStatus } from './idle-types.ts'
 import type ContextManager from './index.ts'
@@ -29,52 +25,17 @@ import { hostCapabilityReadout, readAgentCompaction, readHostRuntimeVersion, res
 
 declare module '@deepseek-ai/cordis' { interface Context { contextInspector: ContextInspector; contextRecovery: ContextRecovery } }
 
-/** Compare at most four exact cuts of the public host projection. It is an
- * approximate occupancy indicator, not provider billing or admission input.
- * An unpriced legacy replacement and any intervening route switch invalidate
- * the post-compaction comparison instead of inventing a comparable baseline.
- */
-export function contextGrowth(registry: SessionProjectionRegistry, observation: Observation, cut: number, signal: AbortSignal): ContextGrowth {
-  let compact = -1; let tool = -1
-  let route: string | undefined
-  let comparable = false
-  for (const event of observation.events) {
-    if (event.seq > cut) break
-    signal.throwIfAborted()
-    if (event.type === 'request/header') {
-      const next = JSON.stringify([event.data.header.config.provider, event.data.header.config.model])
-      if (next !== route) comparable = false
-      route = next
-    }
-    if (event.type === 'user/message' && typeof event.surfaceOp === 'object' && isCompactCheckpointSource(event.data.source)) {
-      compact = event.seq
-      const claim = observation.events[event.seq - 1]
-      comparable = route !== undefined && claim?.type === 'compaction/summary'
-        && claim.data.compactionId === event.data.source.compactionId
-        && claim.data.shadowedRange.start === event.surfaceOp.startSeq && claim.data.shadowedRange.end === event.surfaceOp.endSeq
-    }
-    if (event.type === 'tool/result' && event.surfaceOp === 'append') tool = event.seq
-  }
-  const cuts = [...new Set([...(compact >= 0 && comparable ? [compact, cut] : []), ...(tool > 0 ? [tool - 1, tool] : [])])].sort((a, b) => a - b)
-  const measured = new Map<number, number>()
-  const pressureAt = pressureReplay(registry, observation)
-  for (const seq of cuts) {
-    signal.throwIfAborted()
-    const tokens = pressureAt(seq)?.projectedTokens
-    if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0) measured.set(seq, tokens)
-  }
-  const delta = (fromSeq: number, toSeq: number): ContextDelta | null => {
-    const beforeTokens = measured.get(fromSeq); const afterTokens = measured.get(toSeq)
-    return beforeTokens === undefined || afterTokens === undefined ? null : { fromSeq, toSeq, beforeTokens, afterTokens, deltaTokens: afterTokens - beforeTokens }
-  }
-  return { sinceCompaction: comparable ? delta(compact, cut) : null, lastToolResult: delta(tool - 1, tool) }
-}
+// Query schemas are immutable. The host also validates the transport, but direct
+// service calls must enforce exactly the same contract.
+const inspectQuery = inspectQuerySchema(), contentQuery = contentQuerySchema()
+const usageQuery = sessionUsageQuerySchema(), teamQuery = teamUsageQuerySchema()
 
 /** Read-only observations; no Agent activation, persistence writes, or model calls. */
 export class ContextInspector extends TypertRemoteService {
   static inject = ['sessionQuery', 'sessions', 'sessionProjections', ...(splitSessionStore ? ['sessionData'] : [])]
   private readonly lifetime = new AbortController()
   private managerRef?: ContextManager
+  private readonly snapshots = new InspectionCache()
   constructor(ctx: Context) {
     super(ctx, 'contextInspector')
     ctx.inject(['contextManager'], child => {
@@ -118,7 +79,7 @@ export class ContextInspector extends TypertRemoteService {
       message: compression.mode === 'native' ? '官方 Basic 仍是压缩 provider；Context Manager 尚未就绪' : `Context 仅查看。${compression.reason}`,
       owner: compression.mode === 'native' || compression.mode === 'other' ? 'other' : 'unknown', compression }
   }
-  private async admission(sessionId: string, cut: number, signal: AbortSignal): Promise<AdmissionReadout | undefined> {
+  private async admission(sessionId: string, cut: number, signal: AbortSignal, view: InspectionCut, observation: SessionObservation): Promise<AdmissionReadout | undefined> {
     // Read existing sessions and exact-route metadata only. Never activate an
     // Agent, generate a model request, or substitute a pressure projection.
     const meter = this.ctx.get('tokenMeter')
@@ -126,9 +87,18 @@ export class ContextInspector extends TypertRemoteService {
     const session = this.ctx.sessions.get(SessionId(sessionId))
     if (!session) return
     try {
-      const measurement = meter.measure(session)
-      if (measurement.logRevision !== cut + 1 || !Number.isSafeInteger(measurement.totalTokens)
-        || measurement.totalTokens < 0) return
+      // Display only. Files, images and plugin projections can change their
+      // token prices without a new event. Always remeasure those, and never
+      // reuse a display reading on the request/compaction path.
+      const data = (observation as { data?: object }).data
+      const version = observation.source === 'live' && data && view.index.fixedPrices && (session as { readonlyView?(): object }).readonlyView?.() === data
+        ? projectionVersion(this.ctx.sessionProjections) : undefined
+      let reading = version && view.meter?.version === version ? view.meter.reading : undefined
+      if (!reading) {
+        const { logRevision, totalTokens, baseline } = meter.measure(session)
+        if (logRevision !== cut + 1 || !Number.isSafeInteger(totalTokens) || totalTokens < 0) return
+        reading = { tokens: totalTokens, logRevision, baseline: baseline.kind }
+      }
       const header = session.requestHeader()
       const config = header?.config
       const context = session.requestContext()
@@ -152,9 +122,10 @@ export class ContextInspector extends TypertRemoteService {
       signal.throwIfAborted()
       if (this.ctx.sessions.get(SessionId(sessionId)) !== session || session.seq !== cut + 1
         || session.requestHeader() !== header || session.requestContext() !== context) return
+      if (version) view.meter = { version, reading }
       const budgets = this.ctx.get('contextBudget')
       const sessionBudget = config && budgets?.available(session.id) ? budgets.tokensFor(session.id, config) : undefined
-      return { tokens: measurement.totalTokens, logRevision: measurement.logRevision, baseline: measurement.baseline.kind,
+      return { ...reading,
         window: typeof window === 'number' && Number.isSafeInteger(window) && window > 0 ? window : null,
         outputReserve: typeof outputReserve === 'number' && Number.isSafeInteger(outputReserve) && outputReserve >= 0 ? outputReserve : null,
         ...(sessionBudget === undefined ? {} : { sessionBudget }) }
@@ -164,7 +135,7 @@ export class ContextInspector extends TypertRemoteService {
       return undefined
     }
   }
-  private async read<T>(sessionId: string, atSeq: number | null, signal: AbortSignal, mode: 'all' | 'none', use: (observation: SessionObservation, cut: number, index: ReturnType<typeof indexContext>, signal: AbortSignal) => T | Promise<T>): Promise<T> {
+  private async read<T>(sessionId: string, atSeq: number | null, signal: AbortSignal, mode: 'all' | 'none', use: (observation: SessionObservation, cut: number, view: ReturnType<InspectionCache['get']>, signal: AbortSignal) => T | Promise<T>): Promise<T> {
     const cancel = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(12000)])
     const observation = await this.ctx.sessionQuery.observeSession(SessionId(sessionId), { signal: cancel, projectionMode: mode })
     try {
@@ -172,37 +143,34 @@ export class ContextInspector extends TypertRemoteService {
       const cut = atSeq ?? observation.cursor
       if (cut > observation.cursor) throw new Error('记录版本已失效，请刷新当前会话。')
       if (cut + 1 > MAX_EVENTS) throw new Error(`当前日志超过 ${MAX_EVENTS.toLocaleString()} 条记录的分析上限。`)
-      const index = indexContext(observation.events.slice(0, cut + 1), this.ctx.sessions.messageProjections)
+      const view = this.snapshots.get(observation, sessionId, cut, this.ctx.sessions.messageProjections)
       cancel.throwIfAborted()
-      return await use(observation, cut, index, cancel)
+      const result = await use(observation, cut, view, cancel)
+      cancel.throwIfAborted()
+      return result
     } finally { observation[Symbol.dispose]() }
   }
   @Remote('inspect')
   async inspect(input: InspectQuery, signal: AbortSignal): Promise<Inspection> {
-    const query = inspectQuerySchema().parse(input)
-    return this.read(query.sessionId, query.atSeq, signal, query.atSeq === null ? 'all' : 'none', async (observation, cut, index, cancel) => {
+    const query = inspectQuery.parse(input)
+    return this.read(query.sessionId, query.atSeq, signal, query.atSeq === null ? 'all' : 'none', async (observation, cut, view, cancel) => {
+      const index = view.index
+      cancel.throwIfAborted()
       const manager = this.getManager()
       const values = observation.projections?.values
       const pressure = values?.contextPressure
       const official = values?.contextBreakdown
       const usage = values?.tokenUsage
       const goalState = values?.goal
-      const admission = query.atSeq === null ? await this.admission(query.sessionId, cut, cancel) : undefined
+      const admission = query.atSeq === null ? await this.admission(query.sessionId, cut, cancel, view, observation) : undefined
       const summary = query.atSeq === null ? manager?.summaryLedger?.stats(query.sessionId) : undefined
       // The Host projection is authoritative for the current cut only. A
       // historical cut keeps the event-log fold and omits every current
       // ledger/archive figure instead of passing them off as old values.
       const tariffs = manager?.prices?.changes
       const calendars = manager?.prices?.calendars
-      const attribution = attributeSession(observation.events.slice(0, cut + 1), {
-        tariffs, calendars,
-        ...(query.atSeq !== null || usage === undefined ? {} : { host: { source: 'host-token-usage',
-          uncachedInputTokens: usage.uncachedInputTokens, cacheReadTokens: usage.cacheReadTokens,
-          cacheWriteTokens: usage.cacheWriteTokens, outputTokens: usage.outputTokens } }),
-        ...(summary === undefined ? {} : { summary: { source: 'summary-ledger', input: summary.input, output: summary.output,
-          cacheRead: summary.cacheRead, cacheWrite: summary.cacheWrite, attempts: summary.attempts, unknownAttempts: summary.unknownAttempts } }),
-        fingerprint: manager?.snapshot?.().prefixDiagnosticsEnabled ?? true,
-      })
+      const attribution = view.accounting(manager, query.atSeq === null ? usage : undefined, summary,
+        manager?.snapshot?.().prefixDiagnosticsEnabled ?? true, query.sessionId)
       const reductions = query.atSeq === null ? manager?.reductionReadout?.(query.sessionId) : undefined
       const efficiency: EfficiencyReadout = {
         accounting: attribution.accounting,
@@ -233,33 +201,29 @@ export class ContextInspector extends TypertRemoteService {
       }
       cancel.throwIfAborted()
       const triggers = new Map((summary?.recent ?? []).map(attempt => [attempt.compactionId, attempt.trigger]))
-      const summaryOperations = query.atSeq === null ? manager?.summaryOperations?.records(query.sessionId) ?? [] : []
+      const summaryOperations = query.atSeq === null ? manager?.summaryOperations?.allRecords(query.sessionId) ?? [] : []
       const summaryCoverage = query.atSeq === null && summary
         ? resolveSummaryCoverage(index.diagnostics.compactions.filter(entry => entry.kind === 'compact'), summary)
         : undefined
       const compactions = index.diagnostics.compactions.map(entry => {
         const checkpoint = entry.checkpointSeq === undefined ? undefined
-          : index.indexed.find(item => item.row.seq === entry.checkpointSeq && item.row.category === 'summary')?.row
+          : view.checkpoint(entry.checkpointSeq)
         const trigger = entry.kind === 'compact' ? triggers.get(entry.id) : undefined
         const run=query.atSeq===null?manager?.summaryOperations?.run(query.sessionId,entry.id):undefined
         const modelCallStatus=run?.endedAt!==undefined?((run.actualDispatched??run.dispatched)===0?'not_dispatched' as const:'dispatched' as const):undefined
         const attempts = entry.kind === 'compact' ? (summary?.recent ?? []).filter(attempt => attempt.compactionId === entry.id) : []
         const summaryCalls = attempts.map(attempt => {
-          const operation = summaryOperations.find(row => row.attemptId === attempt.id)
+          const operation = summaryOperations.find(row => row.attemptId === attempt.id && row.compactionId === entry.id)
           return { purpose: operation?.purpose ?? 'unknown' as const, status: attempt.status,
             input: attempt.input, output: attempt.output, cacheRead: attempt.cacheRead, cacheWrite: attempt.cacheWrite }
         })
         const summaryCallCoverage = entry.kind !== 'compact' || query.atSeq !== null ? undefined
           : !summary ? 'unknown' as const : summaryCoverage === 'complete' ? 'complete' as const
             : attempts.length > 0 ? 'partial' as const : 'unknown' as const
-        return { ...entry, ...(checkpoint ? { checkpoint } : {}), ...(run?{execution:`Context ${run.version} · 总限${run.totalMs/1000}s/首输出${run.firstOutputMs/1000}s/停滞${run.stallMs/1000}s · 调用准入${run.dispatched}/实际派发${run.actualDispatched??'未知'} · ${run.reasonCode ?? '执行中'}`} : {}), ...(run?.reasonCode==='prepared'?{status:'unapplied' as const,error:'人工急救预检完成，未调用模型'}:{}), ...(trigger===undefined?{}:{trigger}),...(modelCallStatus?{modelCallStatus}:{}), ...(summaryCalls.length ? { summaryCalls, summaryCallCoverage } : summaryCallCoverage === undefined ? {} : { summaryCallCoverage }) }
+        return { ...entry, ...(checkpoint ? { checkpoint: { ...checkpoint } } : {}), ...(run?{execution:`Context ${run.version} · 总限${run.totalMs/1000}s/首输出${run.firstOutputMs/1000}s/停滞${run.stallMs/1000}s · 调用准入${run.dispatched}/实际派发${run.actualDispatched??'未知'} · ${run.reasonCode ?? '执行中'}`} : {}), ...(run?.reasonCode==='prepared'?{status:'unapplied' as const,error:'人工急救预检完成，未调用模型'}:{}), ...(trigger===undefined?{}:{trigger}),...(modelCallStatus?{modelCallStatus}:{}), ...(summaryCalls.length ? { summaryCalls, summaryCallCoverage } : summaryCallCoverage === undefined ? {} : { summaryCallCoverage }) }
       })
-      const needle = query.search.trim().toLocaleLowerCase()
-      const matched = index.indexed.map(item => item.row).filter(row => (query.archived || row.current)
-        && (query.category === 'all' || row.category === query.category)
-        && (query.group === undefined || contextGroups.find(group => group.id === query.group)?.categories.some(category => category === row.category))
-        && (!needle || `${row.title} ${row.source}`.toLocaleLowerCase().includes(needle)))
-      matched.sort(query.sort === 'size' ? (a, b) => b.tokens - a.tokens || b.seq - a.seq || a.id.localeCompare(b.id) : (a, b) => a.seq - b.seq || a.id.localeCompare(b.id))
+      const matched = view.match(query)
+      const series = view.pressure(this.ctx.sessionProjections, observation, cancel, query.atSeq === null)
       const config = index.header?.config
       const agent = query.atSeq === null ? this.ctx.get('agents')?.get(SessionId(query.sessionId)) : undefined
       const compression = query.atSeq === null ? readAgentCompaction(this.ctx, agent?.ctx, agent) : undefined
@@ -273,21 +237,21 @@ export class ContextInspector extends TypertRemoteService {
         efficiency,
         ...(reductions === undefined ? {} : { reduction: reductions }),
         ...(cooperation === undefined ? {} : { cooperation }),
-        ...(query.atSeq === null ? { contextGrowth: contextGrowth(this.ctx.sessionProjections, observation, cut, signal) } : {}),
+        ...(query.atSeq === null ? { contextGrowth: series.contextGrowth } : {}),
         model: config ? { provider: config.provider, model: config.model, effort: config.reasoningEffort === undefined ? null : String(config.reasoningEffort), maxTokens: typeof config.maxTokens === 'number' && Number.isFinite(config.maxTokens) && config.maxTokens >= 0 ? config.maxTokens : null } : null,
         ...(query.atSeq === null && goalState ? { goal: { phase: goalState.goal.phase,
           blockedReason: goalState.goal.blockedReason === undefined ? null : { code: goalState.goal.blockedReason.code, message: goalState.goal.blockedReason.message },
           roundsStarted: goalState.roundsStarted, maxGoalRounds: goalState.goal.maxGoalRounds } } : {}),
         ...(compression === undefined ? {} : { compression }),
-        pressureHistory: pressureHistory(this.ctx.sessionProjections, observation, cut, signal),
-        parts: index.parts, rows: matched.slice(query.offset, query.offset + 50), total: matched.length, offset: query.offset, pageSize: 50,
-        activeCount: index.indexed.filter(item => item.row.current).length, archivedCount: index.indexed.filter(item => !item.row.current).length,
-        requests: index.requests, requestCount: index.requestCount, compactions }
+        pressureHistory: series.pressureHistory,
+        parts: index.parts.map(row => ({ ...row })), rows: matched.slice(query.offset, query.offset + 50).map(row => ({ ...row })), total: matched.length, offset: query.offset, pageSize: 50,
+        activeCount: index.activeCount, archivedCount: index.indexed.length - index.activeCount,
+        requests: index.requests.map(row => ({ ...row })), requestCount: index.requestCount, compactions }
     })
   }
   @Remote('sessionUsage')
   async sessionUsage(input: SessionUsageQuery, signal: AbortSignal): Promise<SessionUsageReadout> {
-    const query = sessionUsageQuerySchema().parse(input)
+    const query = usageQuery.parse(input)
     const cancel = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(12000)])
     const observation = await this.ctx.sessionQuery.observeSession(SessionId(query.sessionId), { signal: cancel, projectionMode: 'all' })
     try {
@@ -296,28 +260,20 @@ export class ContextInspector extends TypertRemoteService {
       const manager = this.getManager()
       const summary = manager?.summaryLedger?.stats(query.sessionId)
       const pricing = manager?.prices?.status()
-      const references = {
-        tariffs: manager?.prices?.changes, calendars: manager?.prices?.calendars,
-        ...(usage === undefined ? {} : { host: { source: 'host-token-usage',
-          uncachedInputTokens: usage.uncachedInputTokens, cacheReadTokens: usage.cacheReadTokens,
-          cacheWriteTokens: usage.cacheWriteTokens, outputTokens: usage.outputTokens } }),
-        ...(summary === undefined ? {} : { summary: { source: 'summary-ledger', input: summary.input, output: summary.output,
-          cacheRead: summary.cacheRead, cacheWrite: summary.cacheWrite, attempts: summary.attempts, unknownAttempts: summary.unknownAttempts } }),
-        fingerprint: false,
-      } as const
-      if (observation.events.length > MAX_EVENTS) {
-        const limited = attributeSession([], references)
-        return { ...estimateSessionCost(limited), ...(pricing && { pricing }), sessionId: query.sessionId, sampledAt: Date.now(), status: 'analysis-limit' }
-      }
-      // This endpoint only needs usage metadata. Avoid even inspecting private system-prompt text.
-      const attribution = attributeSession(observation.events, references)
+      const limited = observation.events.length > MAX_EVENTS
+      // Never index message bodies or compute a prefix fingerprint on a usage read.
+      const view = limited ? this.snapshots.empty() : this.snapshots.get(observation, query.sessionId, observation.cursor)
+      // The host projection includes the inherited prefix. Never charge it again on a fork.
+      const inherited = observation.inheritedEventCount ?? 0
+      if (!Number.isSafeInteger(inherited) || inherited < 0 || inherited > observation.events.length) throw new RangeError('Invalid inherited event boundary')
+      const attribution = view.accounting(manager, inherited ? undefined : usage, summary, false, query.sessionId, inherited)
       cancel.throwIfAborted()
-      return { ...estimateSessionCost(attribution), ...(pricing && { pricing }), sessionId: query.sessionId, sampledAt: Date.now(), status: 'ready' }
+      return { ...estimateObservedCost(attribution, limited || inherited ? undefined : observation.events), ...(inherited ? { branchOnly: true } : {}), ...(pricing && { pricing }), sessionId: query.sessionId, sampledAt: Date.now(), status: limited ? 'analysis-limit' : 'ready' }
     } finally { observation[Symbol.dispose]() }
   }
   @Remote('teamUsage')
   async teamUsage(input: TeamUsageQuery, signal: AbortSignal): Promise<TeamUsageReadout> {
-    const query = teamUsageQuerySchema().parse(input)
+    const query = teamQuery.parse(input)
     const cancel = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(12000)])
     const observations = new Map<string, SessionObservation>()
     let disposed = false
@@ -403,7 +359,8 @@ export class ContextInspector extends TypertRemoteService {
         const stats = this.getManager()?.summaryLedger?.stats(member.id)
         const summary = stats === undefined ? undefined : { source: 'summary-ledger', input: stats.input, output: stats.output,
           cacheRead: stats.cacheRead, cacheWrite: stats.cacheWrite, attempts: stats.attempts, unknownAttempts: stats.unknownAttempts }
-        const attribution = attributeOwnedSession(observation.events, observation.inheritedEventCount, summary, tariffs, calendars)
+        const attribution = attributeOwnedSession(observation.events, observation.inheritedEventCount, summary, tariffs, calendars,
+          summaryEvidence(member.id, stats, stats?.recent?.some(r => r.status === 'failed') ? this.getManager()?.summaryOperations?.allRecords(member.id) : undefined))
         const compactions = owned.flatMap(event => event.type === 'compaction/start' ? [{ id: event.data.compactionId, startedAt: event.time }] : [])
         const summaryCoverage = resolveSummaryCoverage(compactions, stats)
         const summaryTokens = stats ? stats.input + stats.output : summaryCoverage === 'complete' ? 0 : null
@@ -451,14 +408,13 @@ export class ContextInspector extends TypertRemoteService {
   }
   @Remote('content')
   async content(input: ContentQuery, signal: AbortSignal): Promise<ContentPage> {
-    const query = contentQuerySchema().parse(input)
-    return this.read(query.sessionId, query.cutSeq, signal, 'none', (_observation, cut, index) => {
-      const item = index.indexed.find(item => item.row.id === query.id)
+    const query = contentQuery.parse(input)
+    return this.read(query.sessionId, query.cutSeq, signal, 'none', (_observation, cut, view) => {
+      const item = view.entry(query.id)
       if (!item) throw new Error('该条目不属于这个会话截面，请重新选择。')
       const sourceOffset = query.sourceOffset ?? 0
       if (query.sourceOffset !== undefined && item.row.category !== 'summary') throw new Error('只有压缩摘要可以读取来源索引。')
-      const bySeq = new Map(index.indexed.filter(entry => entry.row.id.startsWith('event:')).map(entry => [entry.row.seq, entry.row]))
-      const sources = item.sourceSeqs?.flatMap(seq => { const row = bySeq.get(seq); return row ? [row] : [] })
+      const sources = view.sources(item)
       if (sources && sourceOffset > sources.length) throw new Error('来源位置已失效，请重新选择摘要。')
       const text = item.body()
       if (query.offset > text.length) throw new Error('内容位置已失效，请重新选择条目。')
@@ -466,7 +422,7 @@ export class ContextInspector extends TypertRemoteService {
       // Keep a UTF-16 surrogate pair on the same page.
       if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!)) end--
       return { sessionId: query.sessionId, cutSeq: cut, id: query.id, text: text.slice(query.offset, end), offset: query.offset, totalChars: text.length, nextOffset: end < text.length ? end : null,
-        ...(sources ? { sources: { rows: sources.slice(sourceOffset, sourceOffset + 4), offset: sourceOffset, total: sources.length, nextOffset: sourceOffset + 4 < sources.length ? sourceOffset + 4 : null } } : {}) }
+        ...(sources ? { sources: { rows: sources.slice(sourceOffset, sourceOffset + 4).map(row => ({ ...row })), offset: sourceOffset, total: sources.length, nextOffset: sourceOffset + 4 < sources.length ? sourceOffset + 4 : null } } : {}) }
     })
   }
 }

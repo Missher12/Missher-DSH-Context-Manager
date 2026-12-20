@@ -91,12 +91,13 @@ export function hasCalendar(year: number, calendars: readonly HolidayYear[]) {
   return HOLIDAYS[year] !== undefined || calendars.some(item => item.year === year)
 }
 
-export function periodAt(now: number, rule = STANDARD_RULE, calendars: readonly HolidayYear[] = []): Period {
+/** A null calendar selects weekday-only pricing, without a holiday exception. */
+export function periodAt(now: number, rule = STANDARD_RULE, calendars: readonly HolidayYear[] | null = []): Period {
   if (!Number.isFinite(now)) return 'unknown'
   const beijing = new Date(now + BEIJING_OFFSET)
   const year = beijing.getUTCFullYear()
-  const holidays = HOLIDAYS[year]
-  const extra = !holidays && calendars.find(item => item.year === year)
+  const holidays = calendars === null ? [] : HOLIDAYS[year]
+  const extra = !holidays && calendars?.find(item => item.year === year)
   if (!holidays && !extra) return 'unknown'
   const day = beijing.getUTCDay()
   const date = beijing.toISOString().slice(5, 10)
@@ -107,7 +108,7 @@ export function periodAt(now: number, rule = STANDARD_RULE, calendars: readonly 
   return rule.windows.some(([start, end]) => minute >= start && minute < end) ? 'peak' : 'offpeak'
 }
 
-export function nextPeriodChange(now: number, rule = STANDARD_RULE, calendars: readonly HolidayYear[] = []): number | null {
+export function nextPeriodChange(now: number, rule = STANDARD_RULE, calendars: readonly HolidayYear[] | null = []): number | null {
   const current = periodAt(now, rule, calendars)
   if (current === 'unknown') return null
   const midnight = beijingDay(now) * DAY - BEIJING_OFFSET

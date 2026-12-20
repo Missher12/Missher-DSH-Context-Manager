@@ -398,7 +398,7 @@ export default class ContextManager extends Service {
     const stats = this.reductionStats?.() ?? { considered: 0, unverified: 0, wouldReduce: 0, published: 0,
       reverted: 0, pending: 0, skipped: 0, failed: 0 }
     const { archive, error } = this.archiveAccess(false)
-    const summary = this.reductionSummary(undefined, 8)
+    const summary = archive?.summary(undefined, 8)
     return { ...stats, mode: policy.toolResultsMode,
       ...(archive === undefined ? {} : { archiveDirectory: archive.directory }),
       ...(error === undefined ? {} : { archiveError: error }),
@@ -410,9 +410,7 @@ export default class ContextManager extends Service {
 
   /** Bounded reduction summary for one session; never reads an original. */
   reductionSummary(sessionId?: string, limit = 16) {
-    const { archive } = this.archiveAccess(false)
-    if (archive === undefined) return undefined
-    return archive.summary(sessionId, limit)
+    return this.archiveAccess(false).archive?.summary(sessionId, limit)
   }
 
   /**
@@ -430,7 +428,7 @@ export default class ContextManager extends Service {
     const stats = this.reductionStats?.() ?? { considered: 0, unverified: 0, wouldReduce: 0, published: 0,
       reverted: 0, pending: 0, skipped: 0, failed: 0 }
     const { archive, error } = this.archiveAccess(false)
-    const summary = this.reductionSummary(sessionId, REDUCTION_RECENT_LIMIT)
+    const summary = archive?.summary(sessionId, REDUCTION_RECENT_LIMIT)
     return {
       mode: policy.toolResultsMode,
       pipelineReported: this.pipelineReported?.() ?? false,

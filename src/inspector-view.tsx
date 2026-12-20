@@ -1,3 +1,4 @@
+import { useLiveRead } from './use-live-read.ts'
 import { Pages } from './pages.tsx'
 import controls from './controls.css'
 import { Drill } from './pages.tsx'
@@ -7,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Button, Input, StateDot, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Policy } from './policy.ts'
-import { categories, defaultQuery, type Category, type ContentPage, type ContentRow, type Inspection, type InspectorApi, type InspectQuery, type RequestRow } from './inspector-types.ts'
+import { categories, defaultQuery, type ContentRow, type Inspection, type InspectorApi, type InspectQuery, type RequestRow } from './inspector-types.ts'
 import { CompactionRecords, UsageDetails, CompactionChart, ContextComposition, PressureTrend, UsageComposition, contextWindow, formatTokens, exactTokens, formatTime } from './inspector-charts.tsx'
 import { inspectorText, type InspectorLocaleKey, type InspectorText } from './inspector-locales.ts'
 import { createRunDiagnostics, type IdleFreshness } from './run-diagnostics.ts'
@@ -448,22 +449,22 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
       setCopyFailed(true); setCopyFeedback(t('copyFailed'))
     }
   }
-  useEffect(() => {
-    const controller = new AbortController()
+  useLiveRead([api, effective, retry, target, t], automatic, async signal => {
     setRequestState(current => current.key === key ? { ...current, loading: true } : { key, loading: true, error: '' })
-    const timer = setTimeout(() => {
-      void api.inspect(effective, controller.signal).then(value => {
-        if (controller.signal.aborted) return
-        if (value.sessionId !== target) {
-          setRequestState({ key, loading: false, error: t('targetMismatch') })
-          return
-        }
-        setData({ value, key })
-        setRequestState({ key, loading: false, error: '' })
-      }).catch(reason => { if (!controller.signal.aborted) setRequestState({ key, loading: false, error: errorText(reason, t) }) })
-    }, 200)
-    return () => { clearTimeout(timer); controller.abort() }
-  }, [api, effective, key, automatic, retry, target, t])
+    try {
+      const value = await api.inspect(effective, signal)
+      if (signal.aborted) return
+      if (value.sessionId !== target) {
+        setRequestState({ key, loading: false, error: t('targetMismatch') })
+        return
+      }
+      setData({ value, key })
+      setRequestState({ key, loading: false, error: '' })
+    } catch (reason) {
+      if (!signal.aborted) setRequestState({ key, loading: false, error: errorText(reason, t) })
+    }
+  // A historical jump first paints its reserved chart area, without showing live numbers.
+  }, { interval: 200, firstDelay: effective.search ? 120 : effective.atSeq !== null ? 16 : 0 })
   function openCheckpoint(row: ContentRow, initial?: StoredContent) {
     if (safeData) setSelectedCompaction({ ...row, initial, sessionId: target, cutSeq: initial?.pages[0]?.cutSeq ?? safeData.cutSeq, historicalCut: effective.atSeq })
   }
@@ -497,7 +498,7 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
         <div className="cmv-page">
           <ContextComposition key={target} data={safeData} policy={accepted.value?.policy} stale={requestStale} t={t} onGroup={showGroup}/>
           <StatCards data={safeData} policy={accepted.value?.policy} idle={idleStatus?.target === target ? idleStatus.value : null} t={t}/>
-          <div id="cmi-history-panel"><PressureTrend key={target} data={safeData} t={t} onCut={showCut}/></div>
+          <div id="cmi-history-panel"><PressureTrend key={target} data={safeData} t={t} onCut={showCut} onInspect={openCheckpoint}/></div>
           <CompactionChart key={target + ':compactions'} data={safeData} t={t} onInspect={openCheckpoint} onRecord={() => { setOpenLatest(value => value + 1); recordsRef.current?.scrollIntoView?.({ block: 'start' }) }}/>
           <UsageComposition data={safeData} t={t} api={api} target={target}
             renderMemberContent={(memberData, row) => <ContentDetail key={`${memberData.sessionId}:${memberData.cutSeq}:${row.id}`} target={memberData.sessionId} cutSeq={memberData.cutSeq} row={row} api={api} t={t} window={contextWindow(memberData)}/>}/>

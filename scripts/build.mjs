@@ -1,4 +1,4 @@
-import { build } from 'esbuild'
+import { build, transform } from 'esbuild'
 import { mkdir, readFile } from 'node:fs/promises'
 import { writeArtifact } from './write-artifact.mjs'
 import { execFileSync } from 'node:child_process'
@@ -15,11 +15,32 @@ const rustTarget = resolve(outdir, '..', '.working-set-target')
 execFileSync('cargo', ['build', '--manifest-path', 'rust/Cargo.toml', '--locked', '--release',
   '--target', 'wasm32-unknown-unknown', '--target-dir', rustTarget], { stdio: 'inherit' })
 const wasm = await readFile(join(rustTarget, 'wasm32-unknown-unknown/release/context_working_set.wasm'))
-const server = await build({ write: false, entryPoints: ['src/index.ts', 'src/engine.ts', 'src/compatibility.ts', 'src/policy.ts', 'src/diagnostics.ts', 'src/inspector.ts', 'src/inspector-fold.ts', 'src/typert.ts', 'src/chart-data.ts', 'src/working-set.ts', 'src/compaction-cycles.ts', 'src/history-tools.ts', 'src/archive.ts', 'src/reducer.ts', 'src/tool-results.ts', 'src/efficiency.ts'],
-  outdir, platform: 'node', format: 'esm', bundle: true, packages: 'external', target: 'es2022', logLevel: 'warning' })
+// Reuse the existing, named ESM entry points. All JS and WASM artifacts
+// stay in lib/ and the host can resolve every public subpath as before.
+const entries = [
+  'index', 'engine', 'compatibility', 'policy',
+  'diagnostics', 'inspector', 'inspector-fold', 'typert',
+  'chart-data', 'working-set', 'compaction-cycles', 'history-tools',
+  'archive', 'reducer', 'tool-results', 'efficiency',
+]
+const shared = new Map(entries.map(name => [resolve('src', name + '.ts'), './' + name + '.js']))
+const production = { minify: true, keepNames: true, charset: 'utf8', legalComments: 'eof' }
+const server = await build({ write: false, entryPoints: [...shared.keys()],
+  outdir, platform: 'node', format: 'esm', bundle: true, packages: 'external', target: 'es2022', logLevel: 'warning',
+  define: { __CONTEXT_SERVER_FILES__: JSON.stringify([...shared.values()]) },
+  plugins: [{ name: 'reuse-server-entries', setup(builder) {
+    builder.onResolve({ filter: /^\.\// }, ({ kind, path, resolveDir }) => {
+      if (kind !== 'import-statement') return
+      const target = shared.get(resolve(resolveDir, path))
+      if (target) return { path: target, external: true }
+    })
+  } }],
+})
 // zod is not a browser platform seed. Bundle our wire codecs; only the host's
 // shared React and UI primitives cross the module-loader boundary.
-const result = await build({ write: false, entryPoints: ['src/client.tsx'], outfile: join(outdir, 'client.js'), platform: 'browser', format: 'cjs', bundle: true, external: ['react', 'react/*', 'react-dom', 'react-dom/*', '@deepseek-ai/dsh-client-ui-primitives'], jsx: 'automatic', target: 'es2022', metafile: true, loader: { '.css': 'text' },
+const result = await build({ ...production, write: false, entryPoints: ['src/client.tsx'], outfile: join(outdir, 'client.js'), platform: 'browser', format: 'cjs', bundle: true, external: ['react', 'react/*', 'react-dom', 'react-dom/*', '@deepseek-ai/dsh-client-ui-primitives'], jsx: 'automatic', target: 'es2022', metafile: true, loader: { '.css': 'text' },
+  // Encode whitespace inside generated validation templates as string escapes.
+  supported: { 'template-literal': false },
   banner: { js: 'window.__ModuleLoader__.load({id:"@missher/dsh-context-manager",factory:(require)=>{var module={exports:{}};var exports=module.exports;' }, footer: { js: 'return module.exports;}});' } })
 await mkdir('verification', { recursive: true })
 // esbuild records output keys relative to its working directory, so an absolute
@@ -39,7 +60,12 @@ const normalizedClient = clientSource.replace(
 if (/node_modules\/\.pnpm\/|(?:\.\.\/)+coordinator\/plugin-cooperation-|candidate-plugin-complete/u.test(normalizedClient)) {
   throw new Error('client bundle contains a local dependency-cache path after normalization')
 }
-for (const file of server.outputFiles) await writeArtifact(file.path, file.contents)
+// Compact after linking to preserve the actual runtime names of exported
+// classes, including esbuild's local names for self-referencing classes.
+for (const file of server.outputFiles) {
+  const { code } = await transform(file.contents, { ...production, format: 'esm', target: 'es2022' })
+  await writeArtifact(file.path, code)
+}
 await writeArtifact(join(outdir, 'working-set.wasm'), wasm)
 await writeArtifact(clientPath, normalizedClient)
 await writeArtifact('verification/client-build.json', JSON.stringify({ outdir, normalizedPathComments, imports: result.metafile.outputs[clientOutput].imports }, null, 2) + '\n')

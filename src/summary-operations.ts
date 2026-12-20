@@ -95,8 +95,6 @@ const keyOf = (...parts: string[]) => createHash('sha256').update(JSON.stringify
 const legacyKey = (row: Pick<ClaimRecord, 'cycle' | 'requestHash'>) => `legacy:${row.cycle}:${row.requestHash}`
 const originKey = (origin: RecoveryOriginRef) => origin.operationId ?? (origin.legacyCycle === undefined
   ? undefined : `legacy:${origin.legacyCycle}:${origin.requestHash}`)
-const hasCommittedRiskAcceptance = (rows: readonly OperationRow[], key: string) => rows.some(row =>
-  row.phase === 'committed' && row.riskAcceptedOriginIds?.includes(key))
 const recoveryOrigins = (selection: RecoverySelection): RecoveryOriginRef[] => {
   const { recoveryRouteHash: _route, additionalOrigins = [], riskAcceptedOriginIds: _risk,
     authorizationRequestHash: _request, authorizationRouteHash: _authorizationRoute, ...primary } = selection
@@ -107,6 +105,25 @@ function unresolved(row: OperationRow): boolean {
   if (row.phase === 'known_failed_unapplied' || row.phase === 'generated_uncommitted') return row.usageComplete !== true
   if (row.phase === 'unknown_interrupted' && row.physicalEnded === true && row.usageComplete === true) return false
   return true
+}
+/** Only committed calls resolve an origin. A pending or undelivered grant
+ * cannot waive a risk. Rebuild from this session's current rows on every gate. */
+function recoveryEvidence(rows: readonly OperationRow[], legacy: readonly ClaimRecord[]) {
+  const recovered = new Set<string>(), accepted = new Set<string>()
+  for (const row of rows) {
+    if (row.phase !== 'committed') continue
+    if (row.recoveryFor) recovered.add(row.recoveryFor)
+    for (const id of row.recoveryForIds ?? []) recovered.add(id)
+    for (const id of row.riskAcceptedOriginIds ?? []) accepted.add(id)
+  }
+  const resolved = (id: string) => recovered.has(id) || accepted.has(id)
+  const pending: string[] = []
+  for (const row of rows) if (unresolved(row) && !resolved(row.operationId)) pending.push(row.operationId)
+  for (const row of legacy) {
+    const key = legacyKey(row)
+    if (!resolved(key)) pending.push(key)
+  }
+  return { resolved, recovered, accepted, pending }
 }
 function planCovers(input: PermitInput, row: Pick<OperationRow, 'sourceStart' | 'sourceEnd'>): boolean {
   if (row.sourceStart === undefined || row.sourceEnd === undefined) return true
@@ -158,11 +175,13 @@ function recoveryAuthorizationToken(input: PermitInput, target: RecoverySelectio
     target.authorizationRequestHash ?? '', target.authorizationRouteHash ?? '')
 }
 
+type EmergencyRow = z.infer<typeof emergencySchema>
+type SessionLedger = { standard: Map<string, OperationRow>; emergency: Map<number, EmergencyRow> }
+
 export class SummaryOperations {
   private readonly table: KvTable<string, OperationRow>
   private readonly grants: KvTable<string, GrantRow>
-  private readonly rows = new Map<string, OperationRow>()
-  private readonly emergencyRows = new Map<string, z.infer<typeof emergencySchema>>()
+  private readonly sessions = new Map<string, SessionLedger>()
   private readonly prepared = new Map<string, { input: PermitInput; token: string; expiresAt: number; cycle: number }>()
   private readonly inputs = new Map<string, PermitInput>()
   private readonly blocked = new Map<string, PermitInput>()
@@ -171,24 +190,47 @@ export class SummaryOperations {
   private poisoned = false
   private disposal?: Promise<void>
   private constructor(private readonly domain: Domain<typeof summaryOperationsSpec>, private readonly emergencyDomain: Domain<typeof emergencySpec>) {
+    const ids = new Set<string>(), authorizations = new Set<string>()
+    const restore = (key: string, row: OperationRow, rescue?: EmergencyRow) => {
+      if (key !== keyOf(row.sessionId, rescue ? String(row.cycle) : row.operationId) || ids.has(row.operationId)
+        || (row.phase === 'recorded') !== (row.settledAt === undefined)) refuse('压缩调用记录不一致，停止收费')
+      ids.add(row.operationId)
+      if (row.authorizationId) {
+        if (authorizations.has(row.authorizationId)) refuse('恢复授权重复消费，停止收费')
+        authorizations.add(row.authorizationId)
+      }
+      this.remember(row, rescue)
+    }
     for (const [key, value] of emergencyDomain.table('calls').entries()) {
-      const row=emergencySchema.parse(value)
-      if(key!==keyOf(row.operation.sessionId,String(row.operation.cycle))) refuse('独立急救账本身份不一致')
-      this.emergencyRows.set(key,row)
+      const row = emergencySchema.parse(value)
+      restore(key, row.operation, row)
     }
     this.table = domain.table('operations'); this.grants = domain.table('grants')
-    for (const [key, value] of this.table.entries()) {
-      const row = operationSchema.parse(value)
-      if (key !== keyOf(row.sessionId, row.operationId) || this.rows.has(row.operationId)
-        || (row.phase === 'recorded' ? row.settledAt !== undefined : row.settledAt === undefined)) refuse('压缩调用记录不一致，停止收费')
-      this.rows.set(row.operationId, row)
-    }
+    for (const [key, value] of this.table.entries()) restore(key, operationSchema.parse(value))
     for (const [key, value] of this.grants.entries()) {
       const row = grantSchema.parse(value)
       if (key !== keyOf(row.sessionId, row.authorizationId) || row.expiresAt <= row.grantedAt) refuse('恢复授权记录不一致')
     }
-    const authorizations = [...this.rows.values()].flatMap(row => row.authorizationId ? [row.authorizationId] : [])
-    if (new Set(authorizations).size !== authorizations.length) refuse('恢复授权重复消费，停止收费')
+  }
+  // Index only validated rows from disk or successful writes. Each transition
+  // replaces the entire value, keeping earlier reads immutable, including links.
+  private remember(row: OperationRow, emergency?: EmergencyRow): void {
+    if (row.recoveryForIds) Object.freeze(row.recoveryForIds)
+    if (row.riskAcceptedOriginIds) Object.freeze(row.riskAcceptedOriginIds)
+    if (row.diagnostic) Object.freeze(row.diagnostic)
+    Object.freeze(row)
+    let ledger = this.sessions.get(row.sessionId)
+    if (!ledger) {
+      ledger = { standard: new Map(), emergency: new Map() }
+      this.sessions.set(row.sessionId, ledger)
+    }
+    if (emergency) ledger.emergency.set(row.cycle, emergency)
+    else ledger.standard.set(row.operationId, row)
+  }
+  private rescue(sessionId: string, id: string) {
+    for (const entry of this.sessions.get(sessionId)?.emergency.values() ?? []) {
+      if (entry.operation.operationId === id) return entry
+    }
   }
   static async open(facility: Pick<DomainFacility, 'open'>): Promise<SummaryOperations> {
     const domain = await facility.open(summaryOperationsSpec)
@@ -196,7 +238,7 @@ export class SummaryOperations {
     try { emergency = await facility.open(emergencySpec); return new SummaryOperations(domain, emergency) } catch (error) { await emergency?.close(); await domain.close(); throw error }
   }
   records(sessionId: string): readonly OperationRow[] {
-    return [...this.rows.values()].filter(row => row.sessionId === sessionId).map(row => Object.freeze({ ...row }))
+    return Array.from(this.sessions.get(sessionId)?.standard.values() ?? [])
   }
   run(sessionId:string,compactionId:string) {return this.emergencyDomain.table('runs').get(keyOf(sessionId,compactionId))}
   async startRun(sessionId:string,compactionId:string,limits:{totalMs:number;firstOutputMs:number;stallMs:number}) {
@@ -213,17 +255,13 @@ export class SummaryOperations {
       if(row && row.endedAt===undefined)await this.emergencyDomain.table('runs').put(key,{...row,endedAt:Date.now(),reasonCode,actualDispatched})})
   }
   allRecords(sessionId: string): readonly OperationRow[] {
-    return [...this.records(sessionId), ...[...this.emergencyRows.values()].map(v=>v.operation).filter(r=>r.sessionId===sessionId).map(row=>Object.freeze({...row}))]
+    const ledger = this.sessions.get(sessionId)
+    return ledger ? [...ledger.standard.values(), ...Array.from(ledger.emergency.values(), entry => entry.operation)] : []
   }
   /** Exact same-source risks one user-confirmed call can resolve. Never guesses across a changed modern source. */
   recoveryTarget(input: PermitInput): RecoverySelection | undefined {
     const all = this.allRecords(input.sessionId)
-    const committedFor = (key: string) => all.some(row => row.phase === 'committed'
-      && (row.recoveryFor === key || row.recoveryForIds?.includes(key)))
-    // A grant is a one-call authorization tied to this exact source/route and
-    // plan. Merely recording its permit, or proving that it was not dispatched,
-    // must not turn its risk list into a durable cross-plan waiver.
-    const previouslyAccepted = (key: string) => hasCommittedRiskAcceptance(all, key)
+    const { resolved, pending } = recoveryEvidence(all, input.legacy)
     const candidates: RecoveryOriginRef[] = []
     const seen = new Set<string>()
     const riskAcceptedOriginIds = new Set<string>()
@@ -233,8 +271,7 @@ export class SummaryOperations {
     }
     for (const row of all) {
       if (!unresolved(row) && row.requestHash !== input.requestHash) continue
-      if (row.phase === 'committed' || row.phase === 'not_dispatched' || committedFor(row.operationId)
-        || previouslyAccepted(row.operationId)) continue
+      if (row.phase === 'committed' || row.phase === 'not_dispatched' || resolved(row.operationId)) continue
       if (!sourceMatchesOrigin(input, row)) riskAcceptedOriginIds.add(row.operationId)
       add({ operationId: row.operationId, requestHash: row.requestHash, routeHash: row.routeHash,
         ...(row.strategyHash === undefined ? {} : { strategyHash: row.strategyHash }),
@@ -244,19 +281,14 @@ export class SummaryOperations {
     }
     for (const row of input.legacy) {
       const key = legacyKey(row)
-      if (committedFor(key) || previouslyAccepted(key)) continue
+      if (resolved(key)) continue
       // Legacy permits have no source hash or plan span. Their outcome and
       // source cannot be inferred, even when the watermark happens to match.
       riskAcceptedOriginIds.add(key)
       add({ legacyCycle: row.cycle, requestHash: row.requestHash, routeHash: input.routeHash,
         sourceHash: input.sourceHash, sourceWatermark: row.sourceWatermark })
     }
-    const unresolvedKeys = all.filter(unresolved).filter(row => !committedFor(row.operationId)
-      && !previouslyAccepted(row.operationId)).map(row => row.operationId)
-    const unresolvedLegacyKeys = input.legacy.filter(row => !committedFor(legacyKey(row))
-      && !previouslyAccepted(legacyKey(row))).map(legacyKey)
-    const candidateKeys = new Set(candidates.map(originKey))
-    if ([...unresolvedKeys, ...unresolvedLegacyKeys].some(key => !candidateKeys.has(key))) return undefined
+    if (pending.some(key => !seen.has(key))) return undefined
     if (candidates.length === 0 || candidates.length > MAX_RECOVERY_ORIGINS
       || riskAcceptedOriginIds.size > MAX_RECOVERY_ORIGINS) return undefined
     const [primary, ...additionalOrigins] = candidates
@@ -267,7 +299,7 @@ export class SummaryOperations {
   }
   emergencyStatus(sessionId: string, legacy: readonly ClaimRecord[] = []) {
     const cycle=this.cycle(sessionId,legacy)
-    const used=!!cycle && this.emergencyRows.has(keyOf(sessionId,String(cycle.cycle)))
+    const used=!!cycle && this.sessions.get(sessionId)?.emergency.has(cycle.cycle) === true
     const eligible=!!cycle && (cycle.primary>=2 || cycle.total>=4) && !used
     return {eligible,used,message:used?'本批历史的独立人工急救已消费，不能重复领取':eligible?emergencyWarning:''}
   }
@@ -284,7 +316,7 @@ export class SummaryOperations {
   /** Final synchronous gate, after every durable await and immediately before llm.stream. */
   assertEmergencyDispatch(sessionId:string,id:string,confirmationHash:string):void {
     if(this.closing || this.poisoned)refuse('账本不可用，未派发人工急救')
-    const saved=[...this.emergencyRows.values()].find(v=>v.operation.sessionId===sessionId && v.operation.operationId===id)
+    const saved = this.rescue(sessionId, id)
     if(!saved || saved.operation.phase!=='recorded' || saved.expiresAt<=Date.now())refuse('人工急救授权已过期或不再有效，未调用模型')
     if(saved.confirmationHash!==confirmationHash)refuse('等待期间配置、工具或原文发生变化，未调用模型')
   }
@@ -312,8 +344,9 @@ export class SummaryOperations {
         ...(riskAcceptedOriginIds.length ? { riskAcceptedOriginIds } : {})})
       const key=keyOf(input.sessionId,String(cycle.cycle)),value={operation:row,expiresAt:plan.expiresAt,acceptedUnknownCost:true as const,confirmationHash:input.confirmation.hash}
       try {await this.emergencyDomain.table('calls').put(key,value)}catch(error){this.poisoned=true;throw error}
-      this.emergencyRows.set(key,value);this.prepared.delete(input.sessionId)
-      return Object.freeze({...row})
+      this.remember(row, value)
+      this.prepared.delete(input.sessionId)
+      return row
     })
   }
   /** Count original-source growth from this watermark; checkpoint replacements do not advance it. */
@@ -346,26 +379,28 @@ export class SummaryOperations {
   }
   private decision(input: PermitInput, allowExactForStatus = false) {
     const all = this.allRecords(input.sessionId)
+    const { recovered, accepted, pending } = recoveryEvidence(all, input.legacy)
     const recoveryRefs = input.recoveryFrom ? recoveryOrigins(input.recoveryFrom) : []
-    const recoveryKeys = new Set<string>()
+    const recoveryKeys = new Set(recoveryRefs.map(originKey))
     const riskAccepted = new Set(input.recoveryFrom?.riskAcceptedOriginIds ?? [])
     if (input.recoveryFrom) {
       if (recoveryRefs.length === 0 || input.routeHash !== input.recoveryFrom.recoveryRouteHash) {
         refuse('恢复路由或来源清单不符合预定的紧凑策略')
       }
-      if ([...riskAccepted].some(key => !recoveryRefs.some(ref => originKey(ref) === key))
+      if ([...riskAccepted].some(key => !recoveryKeys.has(key))
         || (riskAccepted.size > 0 && (!input.recoveryFrom.authorizationRequestHash || !input.recoveryFrom.authorizationRouteHash
           || input.sourceStart === undefined || input.sourceEnd === undefined || input.sourceEnd < input.sourceStart))) {
         refuse('历史风险接受缺少当前请求、路由或完整计划范围绑定')
       }
+      const operations = new Map(all.map(row => [row.operationId, row]))
+      const legacy = new Map(input.legacy.map(row => [legacyKey(row), row]))
       for (const ref of recoveryRefs) {
         const key = originKey(ref)
-        if (!key || recoveryKeys.has(key) || input.requestHash === ref.requestHash
+        if (!key || recoveryKeys.size !== recoveryRefs.length || input.requestHash === ref.requestHash
           || (ref.strategyHash !== undefined && (input.strategyHash === undefined || input.strategyHash === ref.strategyHash))
         ) refuse('恢复必须改变策略并绑定不重复的原始来源')
-        recoveryKeys.add(key)
         if (ref.operationId) {
-          const origin = all.find(row => row.operationId === ref.operationId)
+          const origin = operations.get(key)
           if (!origin || origin.sessionId !== input.sessionId || origin.requestHash !== ref.requestHash
             || origin.routeHash !== ref.routeHash || origin.sourceHash !== ref.sourceHash
             || origin.sourceWatermark !== ref.sourceWatermark
@@ -377,16 +412,15 @@ export class SummaryOperations {
             refuse('恢复来源无法证明与旧调用相同或包含旧来源前缀及压缩范围；须由用户明确接受历史费用未知')
           }
         } else {
-          const old = input.legacy.find(row => row.cycle === ref.legacyCycle && row.requestHash === ref.requestHash
-            && row.sourceWatermark === ref.sourceWatermark)
-          if (!old || (!riskAccepted.has(key) && input.sourceWatermark !== old.sourceWatermark)
+          const old = legacy.get(key)
+          if (!old || old.cycle !== ref.legacyCycle || old.requestHash !== ref.requestHash || old.sourceWatermark !== ref.sourceWatermark
+            || (!riskAccepted.has(key) && input.sourceWatermark !== old.sourceWatermark)
             || (riskAccepted.has(key) && ref.sourceHash !== input.sourceHash)) {
             refuse('旧调用缺少来源哈希；须由用户明确接受历史费用未知并绑定当前原文')
           }
         }
-        if (all.some(row => row.phase === 'committed'
-          && (row.recoveryFor === key || row.recoveryForIds?.includes(key)))) refuse('该原始调用已由成功恢复解决')
-        if (hasCommittedRiskAcceptance(all, key)) refuse('该历史风险已明确接受，不重复授权')
+        if (recovered.has(key)) refuse('该原始调用已由成功恢复解决')
+        if (accepted.has(key)) refuse('该历史风险已明确接受，不重复授权')
       }
     }
     const previous = this.cycle(input.sessionId, input.legacy)
@@ -416,19 +450,11 @@ export class SummaryOperations {
     if (!newCycle && previous && (previous.total >= 4 || (input.purpose !== 'repair' && previous.primary >= 2))) {
       refuse(`本批历史已达到 2 个主摘要 / 4 次总调用上限（已用主摘要 ${previous.primary}/2、总调用 ${previous.total}/4）；这是调用额度阻断，本次未调用摘要模型；修改时限不返还未知调用额度，任务原文保留`, 'budget_exhausted')
     }
-    const hasCommittedRecovery = (row: OperationRow) => all.some(candidate => candidate.phase === 'committed'
-      && (candidate.recoveryFor === row.operationId || candidate.recoveryForIds?.includes(row.operationId)))
-    const hasAcceptedRisk = (key: string) => hasCommittedRiskAcceptance(all, key)
-    const globallyUnresolved = all.filter(row => unresolved(row) && !hasCommittedRecovery(row) && !hasAcceptedRisk(row.operationId))
-    const hasCommittedLegacyRecovery = (row: ClaimRecord) => all.some(candidate => candidate.phase === 'committed'
-      && (candidate.recoveryFor === legacyKey(row) || candidate.recoveryForIds?.includes(legacyKey(row))))
-    const globallyUnresolvedLegacy = input.legacy.filter(row => !hasCommittedLegacyRecovery(row) && !hasAcceptedRisk(legacyKey(row)))
     if (input.recoveryFrom) {
-      if (globallyUnresolved.some(row => !recoveryKeys.has(row.operationId))
-        || globallyUnresolvedLegacy.some(row => !recoveryKeys.has(legacyKey(row)))) {
+      if (pending.some(key => !recoveryKeys.has(key))) {
         refuse('存在本次来源范围未覆盖的跨周期未知调用，不能用一次恢复清除')
       }
-    } else if ((globallyUnresolved.length > 0 || globallyUnresolvedLegacy.length > 0) && !allowExactForStatus) {
+    } else if (pending.length > 0 && !allowExactForStatus) {
       refuse(input.unboundManual
         ? '旧手动调用预算需要核验，不能授权或派发新收费'
         : '存在跨周期尚未解决的摘要调用和未知费用风险；新增输入、来源水位或新周期不能绕过阻断，恢复必须改变摘要策略并明确授权')
@@ -439,13 +465,8 @@ export class SummaryOperations {
     // explicit grant: the same large history is never silently re-dispatched.
     const sameRequiresGrant = same.some(row => row.phase !== 'not_dispatched' && row.phase !== 'committed')
     if (sameRequiresGrant && !input.recoveryFrom && !allowExactForStatus) refuse('恢复必须改变摘要策略；相同请求不得重新派发')
-    // Changing request text or model cannot silently escape an unresolved primary.
-    const pending = !newCycle && input.purpose !== 'repair' && all.some(row => row.cycle === previous?.cycle
-      && unresolved(row) && !hasCommittedRecovery(row) && !hasAcceptedRisk(row.operationId))
-    const legacyPending = !newCycle && input.purpose !== 'repair' && input.legacy.some(row => row.cycle === previous?.cycle
-      && !hasCommittedLegacyRecovery(row) && !hasAcceptedRisk(legacyKey(row)))
-    const unknown = input.recoveryFrom !== undefined || globallyUnresolved.length > 0 || globallyUnresolvedLegacy.length > 0
-      || legacySame || legacyPending || sameRequiresGrant || pending
+    // Pending includes the current cycle as well as older unresolved calls.
+    const unknown = input.recoveryFrom !== undefined || pending.length > 0 || legacySame || sameRequiresGrant
     const reissue = input.recoveryFrom !== undefined || same.length > 0 || legacySame
     if (same.some(row => row.reissue || row.authorizationId)) refuse('相同请求已恢复过一次，停止重复收费')
     return { cycle: newCycle ? (previous?.cycle ?? 0) + 1 : previous!.cycle,
@@ -523,7 +544,7 @@ export class SummaryOperations {
       await this.write(row)
       this.inputs.set(row.operationId, { ...input })
       this.blocked.delete(input.sessionId)
-      return Object.freeze({ ...row })
+      return row
     })
   }
   /** Read only. No grant is created by inspector reads or ordinary continue messages. */
@@ -536,13 +557,7 @@ export class SummaryOperations {
         if (cycle && (cycle.primary >= 2 || cycle.total >= 4) && !rows.some(row => row.phase === 'committed')) {
           return { available: false, message: `本批历史额度已满：主摘要 ${cycle.primary}/2、总调用 ${cycle.total}/4；未授权新收费。修改时限或重启不返还未知额度，请先核验原调用结果。` }
         }
-        const all = this.allRecords(sessionId)
-        const committedFor = (key: string) => all.some(row => row.phase === 'committed'
-          && (row.recoveryFor === key || row.recoveryForIds?.includes(key)))
-        const previouslyAccepted = (key: string) => hasCommittedRiskAcceptance(all, key)
-        const unresolvedOperations = all.some(row => unresolved(row) && !committedFor(row.operationId) && !previouslyAccepted(row.operationId))
-        const unresolvedLegacy = legacy.some(row => !committedFor(legacyKey(row)) && !previouslyAccepted(legacyKey(row)))
-        if (unresolvedOperations || unresolvedLegacy) {
+        if (recoveryEvidence(this.allRecords(sessionId), legacy).pending.length) {
           return { available: false, message: '旧压缩调用记录仍待核验；当前没有已绑定的恢复计划，未授权新收费。' }
         }
       } catch { return { available: false, message: '压缩调用记录无法核验，停止收费' } }
@@ -556,13 +571,7 @@ export class SummaryOperations {
       if (!decision.unknown || input.unboundManual) return { available: false, message: '旧调用预算需要核验，不能授权新收费' }
       const target = this.recoveryTarget(statusInput)
       if (!target) {
-        const all = this.allRecords(sessionId)
-        const committedFor = (key: string) => all.some(row => row.phase === 'committed'
-          && (row.recoveryFor === key || row.recoveryForIds?.includes(key)))
-        const unresolvedCount = all.filter(row => unresolved(row) && !committedFor(row.operationId)
-          && !hasCommittedRiskAcceptance(all, row.operationId)).length
-          + statusInput.legacy.filter(row => !committedFor(legacyKey(row))
-            && !hasCommittedRiskAcceptance(all, legacyKey(row))).length
+        const unresolvedCount = recoveryEvidence(this.allRecords(sessionId), statusInput.legacy).pending.length
         if (unresolvedCount > MAX_RECOVERY_ORIGINS) {
           return { available: false, originCount: unresolvedCount,
             message: `当前有 ${unresolvedCount} 笔未决来源，超过单次受限迁移上限 ${MAX_RECOVERY_ORIGINS}；没有授权新调用，也未清除任何历史记录。请先通过明确、可审计的本地迁移分组整理来源。` }
@@ -615,8 +624,10 @@ export class SummaryOperations {
       for (const key of ['attemptId', 'compactionId'] as const) {
         if (extra[key] !== undefined && row[key] !== undefined && extra[key] !== row[key]) refuse('压缩调用身份不能覆盖')
       }
-      const defined = Object.fromEntries(Object.entries(extra).filter(([, value]) => value !== undefined))
-      await this.write(operationSchema.parse({ ...row, ...defined }))
+      // A compaction id is already mandatory on the original claim.
+      if (extra.attemptId !== undefined && row.attemptId === undefined) {
+        await this.write(operationSchema.parse({ ...row, attemptId: extra.attemptId }))
+      }
     })
   }
   async describe(sessionId: string, id: string, diagnostic: NonNullable<OperationRow['diagnostic']>): Promise<void> {
@@ -632,7 +643,8 @@ export class SummaryOperations {
       const row = this.requireRow(sessionId, id)
       if (row.phase !== 'recorded') return // Phase is immutable; late physical/usage proof has its own monotonic writer.
       const usageComplete = row.usageComplete === true || extra.usageComplete === true ? true : extra.usageComplete ?? row.usageComplete
-      await this.write(operationSchema.parse({ ...row, ...extra,
+      await this.write(operationSchema.parse({ ...row,
+        ...(extra.reasonCode === undefined ? {} : { reasonCode: extra.reasonCode }),
         ...(row.physicalEnded === true || extra.physicalEnded === true ? { physicalEnded: true } : {}),
         ...(usageComplete === undefined ? {} : { usageComplete }),
         phase, settledAt: Date.now() }))
@@ -655,7 +667,7 @@ export class SummaryOperations {
     })
   }
   private requireRow(sessionId: string, id: string): OperationRow {
-    const row = this.rows.get(id) ?? [...this.emergencyRows.values()].find(v=>v.operation.operationId===id)?.operation
+    const row = this.sessions.get(sessionId)?.standard.get(id) ?? this.rescue(sessionId, id)?.operation
     if (!row || row.sessionId !== sessionId) refuse('压缩调用身份不匹配')
     return row
   }
@@ -667,15 +679,17 @@ export class SummaryOperations {
       ...(input.sourceAncestors === undefined ? {} : { sourceAncestors: input.sourceAncestors.map(row => ({ ...row })) }) })
   }
   private async write(row: OperationRow): Promise<void> {
-    const emergencyKey=keyOf(row.sessionId,String(row.cycle)),emergency=this.emergencyRows.get(emergencyKey)
+    const emergency = this.sessions.get(row.sessionId)?.emergency.get(row.cycle)
     if(emergency?.operation.operationId===row.operationId) {
+      const emergencyKey = keyOf(row.sessionId, String(row.cycle))
       const value={...emergency,operation:row}
       try {await this.emergencyDomain.table('calls').put(emergencyKey,value)}catch(error){this.poisoned=true;throw error}
-      this.emergencyRows.set(emergencyKey,value);return
+      this.remember(row, value)
+      return
     }
     try { await this.table.put(keyOf(row.sessionId, row.operationId), row) }
     catch (error) { this.poisoned = true; throw error }
-    this.rows.set(row.operationId, row)
+    this.remember(row)
   }
   close(): Promise<void> {
     if (!this.disposal) { this.closing = true; this.disposal = this.chain.then(async () => {try {await this.emergencyDomain.close()}finally{await this.domain.close()}}) }

@@ -4,6 +4,8 @@
  * compaction-basic (Copyright DeepSeek, MIT; see THIRD_PARTY_NOTICES.md).
  * The plugin owns the final cancellation check; no patched Basic class is required.
  */
+import { checkpointContent } from './checkpoint-content.ts'
+export { checkpointContent } from './checkpoint-content.ts'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { CompactionId, ManualCompactionError, compactCheckpointSource, toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction'
@@ -38,12 +40,6 @@ interface Options {
   flush?: () => Promise<void>
 }
 class SurfaceChangedError extends Error {}
-
-const PREAMBLE = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
-
-export function checkpointContent(summary: readonly ContentBlock[]): ContentBlock[] {
-  return [{ type: 'text', text: `${PREAMBLE}\n\n<compacted-summary>` }, ...summary, { type: 'text', text: '</compacted-summary>' }]
-}
 
 function selection(session: Session, start: SessionSeq, end: SessionSeq) {
   const nodes = session.surface.nodes, first = nodes.indexOf(start), last = nodes.indexOf(end)

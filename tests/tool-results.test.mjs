@@ -432,6 +432,158 @@ test('archive: a dedup hit re-verifies the blob and never publishes a dead refer
   reopened.close()
 })
 
+function sharedArchive(t) {
+  const root = path.join(tempRoot(t), 'archive')
+  const archive = TextArchive.open(root, { create: true })
+  const save = (sessionId, callId, extra, target = archive) => target.save({ text: 'shared tool output '.repeat(16),
+    source: 'tool:bash', rule: reducer.RULE_ID, ruleVersion: reducer.RULE_VERSION,
+    shortenedChars: 20, sessionId, callId, complete: true, ...extra })
+  return { root, archive, save }
+}
+
+test('archive: complete rows with invalid UTF-8 cannot acquire a different session identity', t => {
+  const { root, archive, save } = sharedArchive(t)
+  save('session-a', 'call')
+  archive.close()
+  const file = path.join(root, 'owners.jsonl')
+  const bytes = fs.readFileSync(file)
+  const at = bytes.indexOf('session-a')
+  assert.ok(at >= 0)
+  bytes[at] = 255
+  fs.writeFileSync(file, bytes)
+  assert.throws(() => TextArchive.open(root), /UTF-8/)
+  assert.deepEqual(fs.readFileSync(file), bytes, 'a corrupt complete row is not a repairable partial append')
+})
+
+test('archive: unpaired surrogates cannot be silently replaced in a saved original', t => {
+  const { root, archive, save } = sharedArchive(t)
+  for (const text of ['左\ud800右', '左\udfff右']) assert.throws(() => save('s', 'a', { text }), /UTF-8/)
+  assert.equal(archive.size, 0)
+  assert.equal(archive.grants, 0)
+  const text = '\ufeff左😀\ufffd右'
+  const { contentId } = save('s', 'a', { text })
+  archive.close()
+  const reopened = TextArchive.open(root)
+  assert.equal(reopened.read(contentId), text)
+  reopened.close()
+})
+
+test('reduction: an original that cannot round-trip through UTF-8 stays intact in the host', async t => {
+  const text = repetitive() + '\n尾部\ud800'
+  const f = await fixture(t, { value: shellResult(text) })
+  const result = await f.execute('bash', { command: 'run', description: 'x' })
+  assert.deepEqual(result.content, [{ type: 'text', text }])
+  assert.equal(f.archive.grants, 0)
+})
+
+test('archive: a torn Chinese code point never consumes bytes of the preceding grant on repair', t => {
+  const { root, archive, save } = sharedArchive(t)
+  const file = path.join(root, 'owners.jsonl')
+  save('甲', '1')
+  archive.close()
+  for (const n of [1, 2]) {
+    const before = fs.readFileSync(file)
+    const tail = Buffer.concat([Buffer.from('{"callId":"'), Buffer.from('记').subarray(0, n)])
+    fs.appendFileSync(file, tail)
+    const next = TextArchive.open(root)
+    assert.equal(next.tornBytes, tail.length)
+    save('乙', String(n), undefined, next)
+    next.close()
+    assert.deepEqual(fs.readFileSync(file).subarray(0, before.length), before)
+    assert.equal(TextArchive.open(root).grants, 1 + n)
+  }
+})
+
+test('archive: a stale repair cannot truncate a row committed by a second handle', t => {
+  const { root, archive, save } = sharedArchive(t)
+  const file = path.join(root, 'owners.jsonl')
+  save('a', '1')
+  archive.close()
+  fs.appendFileSync(file, '{"v":')
+  const current = TextArchive.open(root), stale = TextArchive.open(root)
+  save('a', '2', undefined, current)
+  const committed = fs.readFileSync(file)
+  assert.throws(() => save('a', '3', undefined, stale), /changed/)
+  assert.equal(stale.writable, false)
+  assert.deepEqual(fs.readFileSync(file), committed)
+  assert.deepEqual(TextArchive.open(root).sessionGrants('a', 10).map(row => row.callId), ['1', '2'])
+})
+
+test('archive: a full manifest counts duplicate physical rows and refuses a write before breaking reopen', t => {
+  const { root, archive, save } = sharedArchive(t)
+  save('s', '1')
+  archive.close()
+  const file = path.join(root, 'owners.jsonl')
+  const line = fs.readFileSync(file, 'utf8')
+  fs.writeFileSync(file, line.repeat(100000))
+  const full = TextArchive.open(root)
+  assert.equal(full.duplicateOwners, 99999)
+  assert.throws(() => save('s', '2', undefined, full), /row limit/)
+  assert.equal(fs.statSync(file).size, Buffer.byteLength(line) * 100000)
+  assert.equal(TextArchive.open(root).grants, 1)
+})
+
+test('archive: bounded session views isolate shared bytes and immutable identities across restart', t => {
+  const { root, archive, save } = sharedArchive(t)
+  const { contentId } = save('a', '1')
+  save('b', '2')
+  save('a', '3')
+  archive.notePublished(contentId, 'a', '1')
+  archive.noteReverted(contentId, 'a', '3', 'withdrawn')
+  for (const view of [archive, TextArchive.open(root)]) {
+    const summary = view.summary('a')
+    assert.deepEqual(summary.recent.map(row => row.callId), ['3', '1'])
+    assert.deepEqual([summary.volume.originals, summary.published.references, summary.reverted, summary.pending], [1, 1, 1, 0])
+    assert.equal(view.summary('b').pending, 1)
+    assert.deepEqual(view.summary('unknown').recent, [])
+    for (const limit of [0, -1, NaN]) {
+      assert.deepEqual(view.summary('a', limit).recent, [])
+      assert.deepEqual(view.summary(undefined, limit).recent, [])
+      assert.deepEqual(view.sessionGrants('a', limit), [])
+    }
+    assert.deepEqual(view.sessionGrants('a', 1), [summary.recent[0]])
+    assert.deepEqual(view.grantsFor(contentId, 'a').map(row => row.callId), ['1', '3'])
+    assert.throws(() => { summary.recent[0].sessionId = 'b' }, TypeError)
+    assert.throws(() => { view.grantsFor(contentId, 'a')[0].contentId = 'other' }, TypeError)
+    assert.throws(() => { view.entry(contentId).originalChars = 0 }, TypeError)
+    summary.recent.pop()
+    assert.equal(view.summary('a').recent.length, 2)
+  }
+})
+
+test('archive: malformed grants cannot poison a restart and missing owners cannot publish savings', t => {
+  const { root, archive, save } = sharedArchive(t)
+  for (const invalid of [{ callId: 'x'.repeat(201) }, { rule: '' }, { source: '' }, { ruleVersion: -1 }, { shortenedChars: NaN }]) {
+    assert.throws(() => save('s', 'c', invalid), /invalid/)
+    assert.equal(archive.size, 0)
+  }
+  const { contentId } = save('s', 'c')
+  archive.notePublished(contentId, 'wrong', 'c')
+  archive.notePublished(contentId, 's', 'other')
+  save('s', 'other')
+  const reopened = TextArchive.open(root)
+  assert.equal(reopened.outcomeOf(contentId, 'wrong', 'c'), undefined)
+  assert.equal(reopened.summary('s').pending, 2)
+  assert.equal(reopened.summary().published.references, 0)
+})
+
+test('archive: distinct tuple identities remain distinct for empty, absent and separator-bearing call ids', t => {
+  const { root, archive, save } = sharedArchive(t)
+  const { contentId } = save('a', 'b\0c')
+  save('a\0b', 'c')
+  save('a', '')
+  save('a', undefined)
+  archive.notePublished(contentId, 'a', 'b\0c')
+  archive.noteReverted(contentId, 'a', '', 'empty id')
+  for (const view of [archive, TextArchive.open(root)]) {
+    assert.equal(view.grants, 4)
+    assert.equal(view.summary('a\0b').pending, 1)
+    assert.equal(view.summary('a').pending, 1)
+    assert.equal(view.revertedReason(contentId, 'a', ''), 'empty id')
+    assert.equal(view.outcomeOf(contentId, 'a'), undefined)
+  }
+})
+
 test('archive: published volume, pending and reverted stay separate and survive a restart', async t => {
   const root = path.join(tempRoot(t), 'archive')
   const text = 'reference text '.repeat(60)

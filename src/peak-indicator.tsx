@@ -1,11 +1,13 @@
+import { useLiveRead } from './use-live-read.ts'
 import { Pages, Drill } from './pages.tsx'
 import controls from './controls.css'
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { Button, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type { SessionUsageReadout } from './inspector-types.ts'
 import { beijingDay, beijingTime, describeRule, isOfficialDeepSeek, modelPrice, nextPeriodChange, periodAt, PRICING_URL, RULE_CHECKED } from './deepseek-period.ts'
+import { HUB_URL, hubPrice } from './reference-price.ts'
 import css from './peak-indicator.css'
 
 export interface PeakIndicatorProps {
@@ -19,8 +21,9 @@ export interface PeakIndicatorProps {
 /** Keep the indicator scoped to this session; current-model changes never rewrite historical estimates. */
 export function PeakIndicator({ sessionId, directory, usagePulse, summaryPulse, readUsage }: PeakIndicatorProps) {
   const model = useSyncExternalStore(callback => directory.subscribe(callback), () => directory.getSnapshot())
-  return isOfficialDeepSeek(model.current) && model.current
-    ? <PeriodClock key={sessionId} sessionId={sessionId} usagePulse={usagePulse} summaryPulse={summaryPulse} readUsage={readUsage} model={model.current.model}/> : null
+  const hub = model.current && hubPrice(model.current, Date.now())
+  return model.current && (isOfficialDeepSeek(model.current) || hub)
+    ? <PeriodClock key={sessionId} sessionId={sessionId} usagePulse={usagePulse} summaryPulse={summaryPulse} readUsage={readUsage} model={model.current.model} hub={hub || undefined}/> : null
 }
 
 const fields = [{ key: 'cache', label: '缓存命中输入' }, { key: 'input', label: '未命中输入' }, { key: 'output', label: '输出' }] as const
@@ -41,12 +44,11 @@ const issueText = {
 
 type UsageState = { loading: boolean; value?: SessionUsageReadout; failed?: boolean }
 
-function PeriodClock({ sessionId, model, usagePulse, summaryPulse, readUsage }: Omit<PeakIndicatorProps, 'directory'> & { model: string }) {
+function PeriodClock({ sessionId, model, hub, usagePulse, summaryPulse, readUsage }: Omit<PeakIndicatorProps, 'directory'> & { model: string; hub?: ReturnType<typeof hubPrice> }) {
   const ref = useRef<HTMLSpanElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const readUsageRef = useRef(readUsage)
-  const hasRead = useRef(false)
   const [now, setNow] = useState(Date.now)
   const [open, setOpen] = useState(false)
   const [usage, setUsage] = useState<UsageState | null>(null)
@@ -57,27 +59,18 @@ function PeriodClock({ sessionId, model, usagePulse, summaryPulse, readUsage }: 
   const id = useId()
 
   useEffect(() => { readUsageRef.current = readUsage }, [readUsage])
-  useEffect(() => {
-    const controller = new AbortController()
-    const signal = controller.signal
-    const load = async () => {
-      hasRead.current = true
-      setUsage(current => ({ loading: true, value: current?.value }))
-      try {
-        const value = await readUsageRef.current(signal)
-        if (signal.aborted) return
-        if (value.sessionId !== sessionId) throw new Error('Session changed')
-        setUsage({ loading: false, value })
-      } catch {
-        if (!signal.aborted) setUsage({ loading: false, failed: true })
-      }
+  const changes = useMemo(() => [revision, summaryRevision], [revision, summaryRevision])
+  useLiveRead([sessionId, retry], changes, async signal => {
+    setUsage(current => ({ loading: true, value: current?.value }))
+    try {
+      const value = await readUsageRef.current(signal)
+      if (signal.aborted) return
+      if (value.sessionId !== sessionId) throw new Error('Session changed')
+      setUsage({ loading: false, value })
+    } catch {
+      if (!signal.aborted) setUsage({ loading: false, failed: true })
     }
-    // Coalesce bursts of projection changes. Idle clock ticks and opening
-    // the details never trigger a full reread of a long session.
-    const timer = hasRead.current ? setTimeout(load, 240) : undefined
-    if (timer === undefined) void load()
-    return () => { clearTimeout(timer); controller.abort() }
-  }, [sessionId, revision, summaryRevision, retry])
+  }, { interval: 240, supersede: true })
 
   // Keep an already-open session current after the background check. All fees
   // still come from one read, not one network request per window or clock tick.
@@ -151,32 +144,35 @@ function PeriodClock({ sessionId, model, usagePulse, summaryPulse, readUsage }: 
     return () => doc?.removeEventListener('keydown', escape, true)
   }, [open])
 
-  const rule = pricing?.tariff.rule
-  const period = periodAt(now, rule, pricing?.calendars)
+  const rule = hub ? undefined : pricing?.tariff.rule
+  const calendars = hub ? null : pricing?.calendars
+  const period = periodAt(now, rule, calendars)
   const label = period === 'peak' ? '高峰期' : period === 'offpeak' ? '低谷期' : '时段待核对'
-  const next = nextPeriodChange(now, rule, pricing?.calendars)
-  const price = modelPrice(model, Math.max(now, usage?.value?.sampledAt ?? 0), pricing ? [pricing.tariff] : [])
+  const next = nextPeriodChange(now, rule, calendars)
+  const price = hub ?? modelPrice(model, Math.max(now, usage?.value?.sampledAt ?? 0), pricing ? [pricing.tariff] : [])
   const checked = pricing?.checkedAt
-  const priceNote = checked
+  const priceNote = hub ? '广州 · 2026-12-18 核对' : checked
     ? (beijingDay(checked) === beijingDay(now) ? '今日已同步' : '沿用 ' + beijingTime(checked) + ' 规则')
     : pricing ? '内置规则' : RULE_CHECKED + ' 核对'
   const readout = usage?.value
   const close = () => { setOpen(false); trigger.current?.focus() }
   const doc = ref.current?.ownerDocument
-  const total = readout?.status === 'ready' ? readout.total ?? (!readout.hasRecords ? 0 : null) : null
+  const total = readout?.status === 'ready' ? readout.total : null
+  const zeroLabel = readout?.zeroReason === 'no-request' ? '未发起请求'
+    : readout?.zeroReason === 'invalid-tools' ? '工具参数被拒，未返回用量' : null
   const estimate = total === null ? (usage?.loading || !usage ? '…' : '—')
-    : (total > 0 && total < 0.01 ? '' : '约 ') + amount(total)
+    : (readout?.zeroReason === 'no-request' || (total > 0 && total < 0.01) ? '' : '约 ') + amount(total)
   const partial = total !== null && readout?.partial
   const summary = readout?.summary
-  const hint = partial ? '本会话部分估价' : '本会话估价'
+  const hint = (partial ? '本会话部分估价' : '本会话估价') + (readout?.tokenHub != null ? ' · 含腾讯云广州参考价' : '')
   const status = usage?.failed ? '读取失败' : readout?.status === 'analysis-limit' ? '记录过多' : !readout ? '读取中' : total === null ? '用量不足，暂无法估价' : null
 
   return <span ref={ref} className="dsh-context-settings cmi-peak" data-period={period}>
     <style data-plugin="dsh-context-manager" data-plugin-css="dsh-context-manager/peak">{controls + css}</style>
     <Tooltip label={hint + ' · 查看明细'} side="top" delayMs={200} disabled={open}>
-      <button ref={trigger} type="button" aria-label={`DeepSeek 官方计费，${label}，${hint} ${estimate}`} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
+      <button ref={trigger} type="button" aria-label={`${hub ? '腾讯云广州参考价' : 'DeepSeek 官方计费'}，${hub?.fixed ? '统一单价' : label}，${hint} ${estimate}`} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
         onClick={() => setOpen(value => !value)}>
-        <span className="cmi-clock">{label}</span><span aria-hidden="true">·</span>
+        {!hub?.fixed && <><span className="cmi-clock">{label}</span><span aria-hidden="true">·</span></>}
         <span className="cmi-estimate">{estimate}{partial && <sup aria-hidden="true">*</sup>}</span>
       </button>
     </Tooltip>
@@ -191,16 +187,23 @@ function PeriodClock({ sessionId, model, usagePulse, summaryPulse, readUsage }: 
           {usage?.failed && <Button size="sm" variant="ghost" onClick={() => setRetry(value => value + 1)}>重试</Button>}
         </div> : <strong>{estimate}</strong>}
       </div>
-      <div className="cmi-price-period" data-period={period}>{label}
+      {!hub?.fixed && <div className="cmi-price-period" data-period={period}>{label}
         {next !== null && <span> · {beijingTime(next)} 转{period === 'peak' ? '低谷' : '高峰'}</span>}
-      </div>
-      {readout?.hasRecords && <Drill className="cmi-price-details" title={<>费用明细</>}>
+      </div>}
+      {zeroLabel && <div className="cmi-price-period">{zeroLabel}</div>}
+      {readout?.hasRecords && !zeroLabel && <Drill className="cmi-price-details" title={<>费用明细</>}>
         <div className="cmi-price-totals">
-          <div><span>高峰</span><span>{readout.peak === null ? '—' : exact(readout.peak)}</span></div>
-          <div><span>低谷</span><span>{readout.offpeak === null ? '—' : exact(readout.offpeak)}</span></div>
-          <div><span>合计</span><strong>{readout.total === null ? '—' : exact(readout.total)}</strong></div>
+          {(readout.peak !== null || readout.fixed == null) && <>
+            <div><span>高峰</span><span>{readout.peak === null ? '—' : exact(readout.peak)}</span></div>
+            <div><span>低谷</span><span>{readout.offpeak === null ? '—' : exact(readout.offpeak)}</span></div>
+          </>}
+          {readout.fixed != null && <div><span>不分时段</span><span>{exact(readout.fixed)}</span></div>}
+          <div><span>{partial ? '已计' : '合计'}</span><strong>{readout.total === null ? '—' : exact(readout.total)}</strong></div>
           {summary?.cost != null && <div><span>其中压缩摘要</span><span>{exact(summary.cost)}</span></div>}
         </div>
+        {readout.branchOnly && <p>仅计入分支创建后的请求</p>}
+        {!!summary?.recovered && <p>已含 {summary.recovered} 次有用量回执的失败压缩</p>}
+        {readout.tokenHub != null && <p>腾讯云广州参考价{total != null && total - readout.tokenHub > 1e-10 && ` ${exact(readout.tokenHub)}`} · 未扣优惠</p>}
         <p>请求 {tokenNumber(readout.requestTokens)} Token · {readout.settledAttempts} 次{readout.retries > 0 && `（含 ${readout.retries} 次重试）`}</p>
         {summary && summary.attempts > 0 && <p>摘要与修复 {tokenNumber(summary.tokens)} Token{summary.unknownAttempts > 0 && ` · ${summary.unknownAttempts} 次未知`}</p>}
         {readout.crossedPeriod && <p>跨时段按首次响应估算，摘要按压缩开始时间估算。</p>}
@@ -208,12 +211,12 @@ function PeriodClock({ sessionId, model, usagePulse, summaryPulse, readUsage }: 
       </Drill>}
       <Drill className="cmi-price-details" title={<>模型单价</>}>
         <p>{price?.name ?? model} · 元 / 百万 Token</p>
-        {price ? <table className="cmi-price-table"><thead><tr><th scope="col">类型</th><th scope="col" data-current={period === 'peak'}>高峰</th><th scope="col" data-current={period === 'offpeak'}>低谷</th></tr></thead>
-          <tbody>{fields.map(({ key, label: fieldLabel }) => <tr key={key}><th scope="row">{fieldLabel}</th><td>{exact(price[key])}</td><td>{exact(price.offpeak[key])}</td></tr>)}</tbody></table>
+        {price ? <table className="cmi-price-table"><thead><tr><th scope="col">类型</th><th scope="col" data-current={period === 'peak'}>{hub?.fixed ? '单价' : '高峰'}</th>{!hub?.fixed && <th scope="col" data-current={period === 'offpeak'}>低谷</th>}</tr></thead>
+          <tbody>{fields.map(({ key, label: fieldLabel }) => <tr key={key}><th scope="row">{fieldLabel}</th><td>{exact(price[key])}</td>{!hub?.fixed && <td>{exact(price.offpeak[key])}</td>}</tr>)}</tbody></table>
           : <p>价格尚未收录</p>}
-        <p>北京时间{describeRule(rule)} 为高峰，其余时间和法定节假日为低谷。</p>
+        {!hub?.fixed && <p>北京时间{describeRule(rule)} 为高峰，其余时间{!hub && '和法定节假日'}为低谷。</p>}
         <p>按请求时的模型和费率估算，以实际账单为准。</p>
-        <p><a href={PRICING_URL} target="_blank" rel="noreferrer">官方价格说明</a> · {priceNote}</p>
+        <p><a href={hub ? HUB_URL : PRICING_URL} target="_blank" rel="noreferrer">官方价格说明</a> · {priceNote}</p>
       </Drill>
       </Pages>
     </div>, doc.body)}

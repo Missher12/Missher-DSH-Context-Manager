@@ -5,6 +5,11 @@ import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+// The build resolves named server entries as siblings. A hot replacement
+// of any shared implementation must invalidate the same startup proof.
+declare const __CONTEXT_SERVER_FILES__: readonly string[] | undefined
+const files = typeof __CONTEXT_SERVER_FILES__ === 'undefined' ? [] : __CONTEXT_SERVER_FILES__
+
 type Proof={ready:boolean;reason:string}
 type Clock={startedAt:number;now:number;elapsed:number}
 // Process-wide verified bytes, isolated per startup boundary. A new schema key
@@ -80,7 +85,8 @@ export function startupProof(moduleUrl:string,profile?:{dir:string;installAnchor
     const startedAt=clock?.startedAt??performance.timeOrigin,now=clock?.now??Date.now(),elapsed=clock?.elapsed??performance.now()
     // The profile patch file is configuration, not an executable generation:
     // editing it after startup must never claim a stale local transport.
-    return inspectStartupFiles([file,anchor],startedAt,now,elapsed,evidenceFor(startedAt))
+    const modules = files.map(name => resolve(dirname(file), name))
+    return inspectStartupFiles([...new Set([file, anchor, ...modules])], startedAt, now, elapsed, evidenceFor(startedAt))
   }catch{return {ready:false,reason:'无法核验实际安装字节与进程启动边界，请正常退出并重新启动；元数据仍不可用时禁止人工急救。'}}
 }
 // Take the earliest possible evidence: the engine may be instantiated long

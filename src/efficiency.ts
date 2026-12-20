@@ -29,17 +29,20 @@
  *   maintenance suspect instead of being labelled as either purpose.
  * - Missing components stay missing: every field carries its own reported and
  *   missing counts, so a partial provider report can never be presented as a
- *   complete account. `0` is only ever written from a reported zero.
+ *   complete account. An omitted cache field is zero only when the exact
+ *   total is exhausted by the other disjoint buckets.
  * @module
  */
 
+import { reconcileSummaries, type SummaryEvidence } from './summary-receipts.ts'
 import { createHash } from 'node:crypto'
 import { canonicalHeader } from './session-store.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm/assistant-stream'
 import type {} from '@deepseek-ai/dsh-llm-retry'
 import type {} from '@deepseek-ai/dsh-compaction/types'
-import { periodAt, tariffAt, modelPrice, type ModelPrice, type Period, type HolidayYear, type Tariff } from './deepseek-period.ts'
+import { referencePrice, type BillingPeriod } from './reference-price.ts'
+import { tariffAt, type ModelPrice, type HolidayYear, type Tariff } from './deepseek-period.ts'
 
 /** The Host's cumulative projection, accepted as the authoritative total. */
 export interface HostUsageReference {
@@ -89,7 +92,7 @@ export interface UsageTotals {
 
 /** Complete route/time aggregates used for cost estimates; unlike request details, never truncated. */
 export interface CostUsageGroup {
-  readonly period: Period
+  readonly period: BillingPeriod
   readonly tariffSince: number | null
   readonly price: ModelPrice | null
   readonly crossedPeriod: boolean
@@ -143,6 +146,7 @@ export interface Attribution {
   readonly costUsage: readonly CostUsageGroup[]
   /** Confirmed LLM calls only, deduplicated by compaction id. Never add ledger totals to their price. */
   readonly summaryUsage: readonly CostUsageGroup[]
+  readonly reconciliation?: ReturnType<typeof reconcileSummaries>
   /** Cache read share of measured input; null when nothing measurable was reported. */
   readonly cacheHitRatio: number | null
   readonly requests: readonly RequestRow[]
@@ -210,15 +214,34 @@ interface Slot {
 }
 
 const FIELD_ORDER = ['uncachedInput', 'cacheRead', 'cacheWrite', 'output'] as const
-type FieldName = typeof FIELD_ORDER[number]
-
-function emptyField(): FieldTotal { return { sum: 0, reported: 0, missing: 0 } }
+function emptyField() { return { sum: 0, reported: 0, missing: 0 } }
+function counters() {
+  return { uncachedInput: emptyField(), cacheRead: emptyField(), cacheWrite: emptyField(), output: emptyField(), withoutUsage: 0 }
+}
+function accumulate(fields: ReturnType<typeof counters>, sample: Sample) {
+  if (isEmptySample(sample)) { fields.withoutUsage++; return false }
+  for (const key of FIELD_ORDER) {
+    const value = sample[key], field = fields[key]
+    if (value === null) field.missing++
+    else { field.sum += value; field.reported++ }
+  }
+  return true
+}
 function token(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 function sampleOf(usage: Record<string, unknown> | undefined): Sample {
-  return { uncachedInput: token(usage?.inputTokens), cacheRead: token(usage?.cacheReadTokens),
-    cacheWrite: token(usage?.cacheWriteTokens), output: token(usage?.outputTokens) }
+  const uncachedInput = token(usage?.inputTokens), output = token(usage?.outputTokens)
+  const cacheRead = token(usage?.cacheReadTokens), cacheWrite = token(usage?.cacheWriteTokens)
+  // pi-ai drops zero-valued cache counters. Only an exact full-call total
+  // can prove that omitted counters were zero. Never infer a positive split.
+  if (usage && uncachedInput !== null && output !== null
+    && (usage.cacheReadTokens === undefined || cacheRead !== null)
+    && (usage.cacheWriteTokens === undefined || cacheWrite !== null)
+    && token(usage.totalTokens) === uncachedInput + output + (cacheRead ?? 0) + (cacheWrite ?? 0)) {
+    return { uncachedInput, output, cacheRead: cacheRead ?? 0, cacheWrite: cacheWrite ?? 0 }
+  }
+  return { uncachedInput, cacheRead, cacheWrite, output }
 }
 function isEmptySample(sample: Sample): boolean { return FIELD_ORDER.every(field => sample[field] === null) }
 function sameSample(left: Sample, right: Sample): boolean { return FIELD_ORDER.every(field => left[field] === right[field]) }
@@ -231,10 +254,28 @@ function sameSample(left: Sample, right: Sample): boolean { return FIELD_ORDER.e
  */
 function usageOf(event: Extract<SessionEvent, { type: 'assistant/message' | 'assistant/attempt' }>): Sample | undefined {
   const explicit = event.type === 'assistant/message' ? event.data.usage : undefined
-  if (explicit !== undefined) return sampleOf(explicit as unknown as Record<string, unknown>)
+  const sample = explicit && sampleOf(explicit as unknown as Record<string, unknown>)
+  if (sample && (FIELD_ORDER.every(key => sample[key] !== null) || token(explicit.totalTokens) === null)) return sample
+  if (!event.data.stream?.length) return sample
   const last = lastAssistantStreamChunk(event.data.stream, 'usage')?.usage
-  if (last === undefined) return undefined
-  return sampleOf(last as unknown as Record<string, unknown>)
+  if (!last) return sample
+  const receipt = sampleOf(last as unknown as Record<string, unknown>)
+  if (!sample) {
+    // The pi-ai error path emits an initialized all-zero usage object
+    // even when no provider receipt was received.
+    if (event.type === 'assistant/attempt' && last.totalTokens === 0 && last.cacheReadTokens === undefined
+      && last.cacheWriteTokens === undefined && last.inputTokens === 0 && last.outputTokens === 0) {
+      const finish = lastAssistantStreamChunk(event.data.stream, 'finish')?.reason.kind
+      if (finish === 'error' || finish === 'aborted') return
+    }
+    return receipt
+  }
+  // A legacy partial message may carry a complete final receipt in the
+  // same stream. Accept only the identical total and all overlapping fields.
+  if (explicit.totalTokens !== last.totalTokens || FIELD_ORDER.some(key => receipt[key] === null
+    || (sample[key] !== null && sample[key] !== receipt[key]))) return sample
+  if (FIELD_ORDER.reduce((sum, key) => sum + receipt[key]!, 0) !== last.totalTokens) return sample
+  return receipt
 }
 
 function systemPromptText(event: SessionEvent): string | undefined {
@@ -243,37 +284,25 @@ function systemPromptText(event: SessionEvent): string | undefined {
 }
 function digest(value: string): string { return createHash('sha256').update(value).digest('hex').slice(0, 16) }
 
-function totalsOf(slots: readonly Slot[], retries: number): UsageTotals {
-  const fields: Record<FieldName, FieldTotal> = { uncachedInput: emptyField(), cacheRead: emptyField(), cacheWrite: emptyField(), output: emptyField() }
-  let withoutUsage = 0
-  for (const slot of slots) {
-    if (isEmptySample(slot.sample)) { withoutUsage++; continue }
-    for (const field of FIELD_ORDER) {
-      const value = slot.sample[field]
-      const held = fields[field]
-      fields[field] = value === null
-        ? { ...held, missing: held.missing + 1 }
-        : { sum: held.sum + value, reported: held.reported + 1, missing: held.missing }
-    }
+function totalsOf(slots: readonly Slot[], retries: number) {
+  const fields = counters(), inclusive = emptyField()
+  let measuredRead = 0, maintenanceSuspects = 0
+  for (const { sample, suspect } of slots) {
+    if (suspect) maintenanceSuspects++
+    if (!accumulate(fields, sample)) continue
+    // Hit ratio and inclusive input use only settlements reporting all three inputs.
+    const { uncachedInput, cacheRead, cacheWrite } = sample
+    if (uncachedInput === null || cacheRead === null || cacheWrite === null) { inclusive.missing++; continue }
+    inclusive.sum += uncachedInput + cacheRead + cacheWrite
+    inclusive.reported++
+    measuredRead += cacheRead
   }
-  const settled = slots.length
-  // Derived cache-inclusive input: known only where all three input components
-  // were reported for the same settlement.
-  let inclusiveSum = 0, inclusiveReported = 0, inclusiveMissing = 0
-  for (const slot of slots) {
-    const parts = [slot.sample.uncachedInput, slot.sample.cacheRead, slot.sample.cacheWrite]
-    if (parts.every(value => value !== null)) { inclusiveSum += parts.reduce((total, value) => total + (value ?? 0), 0); inclusiveReported++ }
-    else if (isEmptySample(slot.sample)) continue
-    else inclusiveMissing++
-  }
-  const complete = withoutUsage === 0
-    && FIELD_ORDER.every(field => fields[field].missing === 0)
-  return { settledAttempts: settled, retries, withoutUsage,
-    uncachedInput: fields.uncachedInput, cacheRead: fields.cacheRead, cacheWrite: fields.cacheWrite, output: fields.output,
-    cacheInclusiveInput: { sum: inclusiveSum, reported: inclusiveReported, missing: inclusiveMissing }, complete }
+  const mirrored: UsageTotals = { ...fields, settledAttempts: slots.length, retries, cacheInclusiveInput: inclusive,
+    complete: fields.withoutUsage === 0 && FIELD_ORDER.every(key => fields[key].missing === 0) }
+  return { mirrored, maintenanceSuspects, cacheHitRatio: inclusive.sum ? measuredRead / inclusive.sum : null }
 }
 
-type PricedSample = Pick<Slot, 'provider' | 'model' | 'routeKnown' | 'time' | 'priceTime' | 'suspect' | 'sample'>
+export type PricedSample = Pick<Slot, 'provider' | 'model' | 'routeKnown' | 'time' | 'priceTime' | 'suspect' | 'sample'>
 
 // The host records a settlement after streaming. Prefer the earliest observed
 // response in that attempt, never the potentially stale session route header.
@@ -282,33 +311,36 @@ function observedTime(first: number | undefined, settled: number): number {
 }
 
 function costUsageOf(slots: Iterable<PricedSample>, changes?: readonly Tariff[], calendars?: readonly HolidayYear[]): CostUsageGroup[] {
-  type MutableGroup = {
-    period: Period; tariffSince: number | null; price: ModelPrice | null; crossedPeriod: boolean; provider: string; model: string; routeKnown: boolean; maintenanceSuspect: boolean
-    settledAttempts: number; withoutUsage: number
-    uncachedInput: FieldTotal; cacheRead: FieldTotal; cacheWrite: FieldTotal; output: FieldTotal
+  type MutableGroup = ReturnType<typeof counters> & {
+    period: BillingPeriod; tariffSince: number | null; price: ModelPrice | null; crossedPeriod: boolean; provider: string; model: string; routeKnown: boolean; maintenanceSuspect: boolean
+    settledAttempts: number
   }
   const groups = new Map<string, MutableGroup>()
+  let previous: MutableGroup | undefined, minute = NaN
   for (const slot of slots) {
-    const tariff = tariffAt(slot.priceTime, changes)
-    const period = periodAt(slot.priceTime, tariff?.rule, calendars)
-    const tariffSince = tariff?.since ?? null
-    const key = JSON.stringify([period, tariffSince, slot.provider, slot.model, slot.routeKnown, slot.suspect])
-    let group = groups.get(key)
-    if (!group) {
-      group = { period, tariffSince, price: modelPrice(slot.model, slot.priceTime, changes), crossedPeriod: false, provider: slot.provider, model: slot.model, routeKnown: slot.routeKnown, maintenanceSuspect: slot.suspect,
-        settledAttempts: 0, withoutUsage: 0, uncachedInput: emptyField(), cacheRead: emptyField(), cacheWrite: emptyField(), output: emptyField() }
-      groups.set(key, group)
+    // Rate changes have millisecond precision, even inside one calendar minute.
+    const nextMinute = Math.floor(slot.priceTime / 60000)
+    let group = previous
+    if (!group || minute !== nextMinute || slot.provider !== group.provider || slot.model !== group.model
+      || slot.routeKnown !== group.routeKnown || slot.suspect !== group.maintenanceSuspect
+      || (changes?.length && slot.provider !== 'tencent-tokenhub' && (tariffAt(slot.priceTime, changes)?.since ?? null) !== group.tariffSince)) {
+      const quote = referencePrice(slot, slot.priceTime, changes, calendars)
+      const key = JSON.stringify([quote.period, quote.tariffSince, slot.provider, slot.model, slot.routeKnown, slot.suspect])
+      group = groups.get(key)
+      if (!group) {
+        group = { ...counters(), ...quote, crossedPeriod: false, provider: slot.provider, model: slot.model,
+          routeKnown: slot.routeKnown, maintenanceSuspect: slot.suspect, settledAttempts: 0 }
+        groups.set(key, group)
+      }
+      previous = group
+      minute = nextMinute
     }
-    if (slot.priceTime !== slot.time && ((tariffAt(slot.time, changes)?.since ?? null) !== tariffSince || periodAt(slot.time, tariff?.rule, calendars) !== period)) group.crossedPeriod = true
+    if (!group.crossedPeriod && slot.priceTime !== slot.time && (changes?.length || Math.floor(slot.time / 60000) !== nextMinute)) {
+      const end = referencePrice(slot, slot.time, changes, calendars)
+      group.crossedPeriod = end.tariffSince !== group.tariffSince || end.period !== group.period
+    }
     group.settledAttempts++
-    if (isEmptySample(slot.sample)) { group.withoutUsage++; continue }
-    for (const field of FIELD_ORDER) {
-      const value = slot.sample[field]
-      const held = group[field]
-      group[field] = value === null
-        ? { ...held, missing: held.missing + 1 }
-        : { sum: held.sum + value, reported: held.reported + 1, missing: held.missing }
-    }
+    accumulate(group, slot.sample)
   }
   return [...groups.values()].sort((a, b) => a.period.localeCompare(b.period) || a.provider.localeCompare(b.provider)
     || a.model.localeCompare(b.model) || Number(a.maintenanceSuspect) - Number(b.maintenanceSuspect))
@@ -322,6 +354,7 @@ function costUsageOf(slots: Iterable<PricedSample>, changes?: readonly Tariff[],
 export function attributeSession(events: readonly SessionEvent[], options: {
   readonly host?: HostUsageReference
   readonly summary?: SummaryReference
+  readonly evidence?: readonly SummaryEvidence[]
   readonly tariffs?: readonly Tariff[]
   readonly calendars?: readonly HolidayYear[]
   /**
@@ -340,6 +373,7 @@ export function attributeSession(events: readonly SessionEvent[], options: {
   const openTurns = new Map<number, number>()
   const summaryStarts = new Map<string, number>()
   const summaries = new Map<string, PricedSample>()
+  const ended = new Set<string>()
   const retryIndex = new Map<string, number>()
   const changes: BudgetChange[] = []
   let fingerprint: Fingerprint | undefined
@@ -349,7 +383,6 @@ export function attributeSession(events: readonly SessionEvent[], options: {
   // the route of the request it belongs to, or to explicit `unknown`.
   let route: { provider: string; model: string } | undefined
   let retries = 0
-  let maintenanceSuspects = 0
 
   for (const event of events) {
     if (event.type === 'compaction/start') {
@@ -370,6 +403,7 @@ export function attributeSession(events: readonly SessionEvent[], options: {
       continue
     }
     if (event.type === 'compaction/end') {
+      if (options.evidence && summaryStarts.has(event.data.compactionId)) ended.add(event.data.compactionId)
       summaryStarts.delete(event.data.compactionId)
       const turn = compactionTurns.get(event.data.compactionId)
       compactionTurns.delete(event.data.compactionId)
@@ -455,7 +489,7 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     if (sample !== undefined) held.priceTime = priceTime
     if (sample !== undefined && !sameSample(sample, held.sample)) held.sample = sample
   }
-  const mirrored = totalsOf(slots, retries)
+  const { mirrored, maintenanceSuspects, cacheHitRatio } = totalsOf(slots, retries)
   const rows: RequestRow[] = slots.slice(-200).map(slot => ({
     ...(slot.priceTime === slot.time ? {} : { priceTime: slot.priceTime }),
     seq: slot.seq, time: slot.time, turn: slot.turn, step: slot.step, settledBy: slot.settledBy, retry: slot.retry,
@@ -464,8 +498,6 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     cacheWrite: slot.sample.cacheWrite, output: slot.sample.output,
     maintenanceSuspect: slot.suspect,
   }))
-  // Counted over every settlement, never over the truncated detail page.
-  maintenanceSuspects = slots.filter(slot => slot.suspect).length
   const host = options.host
   const differences: BucketDifference[] = host === undefined ? [] : ([
     ['uncachedInputTokens', host.uncachedInputTokens, mirrored.uncachedInput.sum],
@@ -474,10 +506,8 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     ['outputTokens', host.outputTokens, mirrored.output.sum],
   ] as const).flatMap(([field, hostValue, mirroredValue]) => hostValue === mirroredValue ? []
     : [{ field, host: hostValue, mirrored: mirroredValue, delta: hostValue - mirroredValue }])
-  const measured = slots.filter(slot => slot.sample.uncachedInput !== null && slot.sample.cacheRead !== null && slot.sample.cacheWrite !== null)
-  const measuredInput = measured.reduce((total, slot) => total + (slot.sample.uncachedInput ?? 0) + (slot.sample.cacheRead ?? 0) + (slot.sample.cacheWrite ?? 0), 0)
-  const measuredRead = measured.reduce((total, slot) => total + (slot.sample.cacheRead ?? 0), 0)
   const summary = options.summary
+  const reconciliation = reconcileSummaries(summaries, summary, options.evidence, ended)
   return {
     accounting: host === undefined ? 'event-log' : 'host-projection',
     ...(host === undefined ? {} : { host }),
@@ -486,8 +516,9 @@ export function attributeSession(events: readonly SessionEvent[], options: {
       note: '现有摘要总账的累计值，含失败与取消尝试；账本没有持久用途字段，摘要与修复合计显示、历史用途未细分，也不与合并后的 compaction/summary 重复相加' } }),
     maintenanceSuspects,
     costUsage: costUsageOf(slots, options.tariffs, options.calendars),
+    ...(reconciliation && { reconciliation }),
     summaryUsage: costUsageOf(summaries.values(), options.tariffs, options.calendars),
-    cacheHitRatio: measuredInput > 0 ? measuredRead / measuredInput : null,
+    cacheHitRatio,
     requests: rows,
     fingerprint: fingerprint ?? null,
     changes: changes.slice(-16),

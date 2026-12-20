@@ -1,4 +1,4 @@
-import { z } from 'zod'
+import * as z from 'zod'
 import { BASE_TARIFF } from './deepseek-period.ts'
 
 const unit = z.number().positive().max(10_000)

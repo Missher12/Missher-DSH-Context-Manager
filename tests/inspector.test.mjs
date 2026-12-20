@@ -70,7 +70,7 @@ async function service(events, projections, extra = {}) {
   ctx.provide('sessionQuery', { async observeSession(sessionId, options) {
     reads.push({ sessionId, ...options })
     const log = typeof events === 'function' ? events(sessionId) : events
-    return { cursor: log.length - 1, events: log, projections: typeof projections === 'function' ? projections(sessionId) : projections,
+    return { cursor: log.length - 1, events: log, inheritedEventCount: extra.inherited ?? 0, projections: typeof projections === 'function' ? projections(sessionId) : projections,
       [Symbol.dispose]() { disposals++ } }
   } })
   await ctx.plugin(Inspector)
@@ -307,4 +307,316 @@ test('attribution reports a missing ledger or archive capability as unavailable,
     assert.equal(Object.hasOwn(result, 'reduction'), false)
     assert.deepEqual(resultCodec('inspect').parse(result), result)
   } finally { await ctxDispose(f.ctx) }
+})
+
+function fixedLog(events) {
+  const freeze = value => {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+      Object.values(value).forEach(freeze)
+      Object.freeze(value)
+    }
+    return value
+  }
+  return freeze(events)
+}
+
+async function immutableService(t, readLog) {
+  const ctx = new Context()
+  const projections = []
+  const header = Object.freeze({ id: 'snapshot' })
+  let reads = 0, disposals = 0, restores = 0
+  const version = { value: new Set() }
+  const usage = { uncachedInputTokens: 250, cacheReadTokens: 10, cacheWriteTokens: 0, outputTokens: 4 }
+  const settings = { prefixDiagnosticsEnabled: false }
+  const prices = { status: () => undefined, changes: [], calendars: [] }
+  ctx.provide('contextManager', { prices, snapshot: () => settings })
+  ctx.provide('sessions', { messageProjections: projections })
+  ctx.provide('sessionProjections', { summaryKeys: () => version.value,
+    restore: () => { restores++; return { snapshot: { values: { contextPressure: { projectedTokens: version.tokens ?? 80 } } }, checkpoint: {} } } })
+  ctx.provide('sessionQuery', { async observeSession(id) {
+    reads++
+    const events = readLog(id)
+    return { source: 'live', cursor: events.length - 1, header, inheritedEventCount: 0, events,
+      projections: { values: { tokenUsage: usage } }, [Symbol.dispose]() { disposals++ } }
+  } })
+  t.after(async () => { await ctx.fiber.dispose(); assert.equal(reads, disposals) })
+  await ctx.plugin(Inspector)
+  const api = ctx.contextInspector
+  const signal = new AbortController().signal
+  const inspect = (patch, abort = signal) => api.inspect({ ...query('snapshot'), ...patch }, abort)
+  const content = (cutSeq, sessionId = 'snapshot') => api.content({ sessionId, cutSeq, id: 'event:1', offset: 0 }, signal)
+  return { inspect, content, projections, settings, usage, prices, version,
+    cost: () => api.sessionUsage({ sessionId: 'snapshot' }, signal), restores: () => restores }
+}
+
+test('one frozen cut reuses projections across tabs, but refreshes on a new projection, cut, session or log', async t => {
+  function sample(value) {
+    const { events, add } = log()
+    add('user/message', user(value), 'append')
+    add('fixture/project', { target: 1 })
+    events.at(-1).ignorable = true
+    return fixedLog(events)
+  }
+  let current = sample('first'), applied = 0
+  const f = await immutableService(t, () => current)
+  const def = suffix => ({ type: 'fixture/project', project: () => {
+    applied++
+    return new Map([[1, user(current[1].data.content[0].text + suffix)]])
+  } })
+  f.projections.push(def('!'))
+  const first = await f.inspect()
+  const restores = f.restores()
+  assert.equal(first.rows.find(row => row.seq === 1).title, 'first!')
+  assert.equal((await f.content(2)).text, 'first!')
+  assert.equal((await f.inspect({ search: 'FIRST' })).total, 1)
+  assert.equal(applied, 1)
+  assert.equal(f.restores(), restores)
+  f.version.value = new Set()
+  f.version.tokens = 111
+  assert.equal((await f.inspect()).pressureHistory.at(-1).tokens, 111)
+  f.projections.splice(0, 1, def('?'))
+  assert.equal((await f.content(2)).text, 'first?')
+  assert.equal((await f.content(1)).text, 'first')
+  assert.equal((await f.content(2)).text, 'first?')
+  assert.equal(applied, 2)
+  assert.equal((await f.content(2, 'another')).text, 'first?')
+  assert.equal(applied, 3)
+  current = sample('second')
+  assert.equal((await f.content(2)).text, 'second?')
+  await assert.rejects(f.inspect({}, AbortSignal.abort()), { name: 'AbortError' })
+  await assert.rejects(f.content(3), /已失效/u)
+})
+
+test('mutable histories and returned rows cannot contaminate later content, counts, prices or usage', async t => {
+  const { events, add } = log()
+  add('user/message', user('before'), 'append')
+  let current = events
+  const f = await immutableService(t, () => current)
+  assert.equal((await f.content(1)).text, 'before')
+  events[1] = { ...events[1], data: user('after') }
+  assert.equal((await f.content(1)).text, 'after')
+  add('request/header', { header: { config: { provider: 'deepseek-official', model: 'deepseek-flash' } } })
+  add('assistant/message', { turn: 1, step: 1, stream: [], usage: { inputTokens: 250, outputTokens: 4, cacheReadTokens: 10, cacheWriteTokens: 0 },
+    message: createMessage({ role: 'assistant', content: text('response'), source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-flash' } }) }, 'append')
+  for (const e of current) e.time += Date.parse('2026-12-14T10:15:00+08:00')
+  current = fixedLog(events)
+  const a = await f.inspect()
+  const safe = structuredClone(a)
+  a.rows[0].title = 'POISON'
+  a.parts[0].tokens = 8888
+  a.requests[0].turn = 76543
+  a.efficiency.requests[0].turn = 877
+  a.pressureHistory[0].tokens = 1
+  assert.deepEqual({ ...await f.inspect(), sampledAt: safe.sampledAt }, safe)
+  const cost = await f.cost()
+  f.usage.outputTokens += 3
+  assert.equal((await f.cost()).requestTokens, cost.requestTokens + 3)
+  assert.equal((await f.inspect()).efficiency.host.outputTokens, 7)
+  f.usage.outputTokens -= 3
+  f.settings.prefixDiagnosticsEnabled = true
+  assert.equal(safe.efficiency.fingerprint, null)
+  assert.ok((await f.inspect()).efficiency.fingerprint)
+  const { BASE_TARIFF } = await import('../src/deepseek-period.ts')
+  const price = structuredClone({ ...BASE_TARIFF, since: Date.parse('2026-12-13T00:00:00+08:00') })
+  f.prices.changes.push(price)
+  const before = (await f.cost()).total
+  assert.ok(before > 0)
+  price.flash.peak.input += 10
+  assert.ok((await f.cost()).total > before)
+})
+
+test('long titles normalize only the preview, including whitespace over a page boundary, without changing original content', () => {
+  const { events, add } = log()
+  const values = ['  中文\n\t' + '文 字 '.repeat(100000), 'a'.repeat(109) + '\t'.repeat(30000) + 'Z',
+    'abc' + ' '.repeat(5000) + 'B' + '\n'.repeat(4097) + 'C ', '   '.repeat(2000), '  ' + 'A💡　B'.repeat(200)]
+  for (const value of values) add('user/message', user(value), 'append')
+  const { indexed } = indexContext(events)
+  for (const [i, value] of values.entries()) {
+    const item = indexed[i + 1]
+    assert.equal(item.row.title, value.trim().replace(/\s+/gu, ' ').slice(0, 110) || '用户消息 · 记录 ' + (i + 1))
+    assert.equal(item.body(), value)
+    assert.equal(item.row.tokens, estimateMessage(user(value)))
+  }
+})
+
+test('an unchanged bill shares settlements with inspection without retaining disabled fingerprints or ignoring changes', async t => {
+  const { events, add } = log()
+  const route = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  add('request/header', { header: { config: route } })
+  let reads = 0
+  const usage = { inputTokens: 250, cacheReadTokens: 10, cacheWriteTokens: 0, outputTokens: 4 }
+  add('assistant/message', { turn: 1, step: 1, stream: [], get usage() { reads++; return usage },
+    message: createMessage({ role: 'assistant', content: text('ok'), source: { kind: 'model', ...route } }) }, 'append')
+  const logView = fixedLog(events)
+  const f = await immutableService(t, () => logView)
+  f.settings.prefixDiagnosticsEnabled = true
+  assert.ok((await f.inspect()).efficiency.fingerprint)
+  const prior = reads
+  assert.equal((await f.cost()).requestTokens, 264)
+  assert.equal(reads, prior)
+  f.settings.prefixDiagnosticsEnabled = false
+  const privateView = await f.inspect()
+  assert.equal(privateView.efficiency.fingerprint, null)
+  assert.deepEqual(privateView.efficiency.changes, [])
+  f.usage.cacheReadTokens += 1
+  assert.equal((await f.cost()).requestTokens, 265)
+  assert.equal((await f.inspect()).efficiency.host.cacheReadTokens, 11)
+})
+
+test('immutable text rows survive an append, but projections, archived flags and other sessions do not leak', async t => {
+  const { events, add } = log()
+  let reads = 0
+  add('user/message', { ...user('stored'), content: [{ type: 'text', get text() { reads++; return 'stored' } }] }, 'append')
+  let current = fixedLog([...events])
+  const f = await immutableService(t, () => current)
+  assert.equal((await f.inspect()).rows.find(r => r.seq === 1).title, 'stored')
+  add('user/message', user('second'), 'append')
+  current = fixedLog([...events])
+  const before = reads
+  assert.equal((await f.inspect()).rows.find(r => r.seq === 1).title, 'stored')
+  assert.equal(reads, before, 'old text should not be formatted again on an append')
+  add('fixture/change', { target: 1 })
+  events.at(-1).ignorable = true
+  f.projections.push({ type: 'fixture/change', project: () => new Map([[1, user('projected')]]) })
+  current = fixedLog([...events])
+  assert.equal((await f.inspect()).rows.find(r => r.seq === 1).title, 'projected')
+  add('user/message', user('replacement'), { op: 'replace', startSeq: 1, endSeq: 2 }, [1, 2])
+  current = fixedLog([...events])
+  assert.equal((await f.inspect()).rows.find(r => r.seq === 1), undefined)
+  const archived = (await f.inspect({ archived: true })).rows.find(r => r.seq === 1)
+  assert.equal(archived.title, 'stored')
+  assert.equal(archived.current, false)
+  assert.equal((await f.content(1)).text, 'stored')
+  const other = log()
+  other.add('user/message', user('another'), 'append')
+  current = fixedLog(other.events)
+  assert.equal((await f.content(1, 'second')).text, 'another')
+})
+
+test('session fee excludes the inherited prefix and its host totals, retaining only branch settlements', async () => {
+  const route = { provider:'tencent-tokenhub',model:'deepseek-v4.1-flash-1214' }
+  const events = [1000,500].map((inputTokens,seq)=>({type:'assistant/message',seq,time:Date.parse('2026-12-18T09:30:00+08:00'),
+    data:{ turn:seq,step:1,message:{ source:route },usage:{inputTokens,outputTokens:5,totalTokens:inputTokens+5} } }))
+  const f = await service(events,{ values:{ tokenUsage:{uncachedInputTokens:1500,outputTokens:10,cacheReadTokens:0,cacheWriteTokens:0} } },{inherited:1})
+  try {
+    const cost = await f.ctx.contextInspector.sessionUsage({sessionId:'branch'},new AbortController().signal)
+    assert.equal(cost.requestTokens,505)
+    assert.equal(cost.settledAttempts,1)
+    assert.equal(cost.total,0.00104)
+    assert.equal(cost.partial,false)
+    assert.equal(cost.branchOnly,true)
+    assert.deepEqual(resultCodec('sessionUsage').parse(cost),cost)
+  } finally {await ctxDispose(f.ctx)}
+})
+
+test('summary recovery requires a unique failed call, a same-session route match and no recorded receipt for it', async () => {
+  const route = { provider:'tencent-tokenhub',model:'deepseek-v4.1-flash-1214' }
+  const time = Date.parse('2026-12-18T09:30:00+08:00'), events=[]
+  const add = (type,compactionId,data={})=>events.push({type,seq:events.length,time,data:{compactionId,turn:null,...data}})
+  const usage = {inputTokens:1000,cacheReadTokens:500,outputTokens:100,totalTokens:1600}
+  const receipt = { ...route, llmStreamCall:true, usage }
+  add('compaction/start','a');add('compaction/summary','a',receipt);add('compaction/end','a')
+  add('compaction/start','b');add('compaction/end','b')
+  const recent = ['a','b'].map((compactionId,i)=>({id:'id-'+i,compactionId,startedAt:time,endedAt:time+10,status:i?'failed':'generated',
+    input:1500,cacheRead:500,cacheWrite:null,output:100}))
+  const stats = {attempts:2,unknownAttempts:0,input:3000,cacheRead:1000,cacheWrite:0,output:200,recent}
+  const ops = recent.map((r,i)=>({sessionId:'trial',attemptId:r.id,compactionId:r.compactionId,routeHash:'a'.repeat(64),
+    phase:i?'known_failed_unapplied':'committed',purpose:'summary',usageComplete:true,physicalEnded:true}))
+  const f = await service(events,undefined,{ contextManager:{summaryLedger:{stats:()=>stats},summaryOperations:{allRecords:()=>ops}} })
+  const read = ()=> f.ctx.contextInspector.sessionUsage({sessionId:'trial'},new AbortController().signal)
+  try {
+    const value=await read()
+    assert.equal(value.summary.cost,0.00564)
+    assert.equal(value.partial,false)
+    assert.equal(value.summary.recovered,1)
+    assert.deepEqual(resultCodec('sessionUsage').parse(value),value)
+    for (const patch of [{sessionId:'other'}, {attemptId:'other'}, {routeHash:'b'.repeat(64)}, {phase:'recorded'}, {physicalEnded:false}, {usageComplete:false}]) {
+      const old=ops[1];ops[1]={...old,...patch}
+      const c = await read()
+      assert.equal(c.total,0.00282)
+      assert.equal(c.partial,true)
+      ops[1]=old
+    }
+    ops.push(ops[1])
+    assert.equal((await read()).total,0.00282)
+    ops.pop()
+    add('compaction/summary','b',receipt)
+    const settled=await read()
+    assert.equal(settled.total,0.00564)
+    assert.equal(settled.summary.recovered,undefined)
+    Object.assign(stats,{attempts:1,input:1500,cacheRead:500,output:100,recent:recent.slice(0,1)})
+    const extra=await read()
+    assert.equal(extra.partial,false)
+    assert.equal(extra.summary.attempts,2)
+    assert.equal(extra.summary.tokens,3200)
+    stats.recent[0].compactionId='unrelated'
+    assert.equal((await read()).partial,true)
+  } finally {await ctxDispose(f.ctx)}
+})
+
+async function zeroFeeRead(events, extra = {}, tokenUsage) {
+  const f = await service(events, {values:{tokenUsage}}, extra)
+  try {
+    const value = await f.ctx.contextInspector.sessionUsage({sessionId:'fee'}, new AbortController().signal)
+    assert.deepEqual(resultCodec('sessionUsage').parse(value),value)
+    return value
+  } finally { await ctxDispose(f.ctx) }
+}
+
+function feeEvents(...entries) {
+  return entries.map(([type,data = {}],seq) => ({type,data,seq,time:1797480000000 + seq}))
+}
+
+test('zero fee for settings-only sessions requires a complete history without any request', async () => {
+  const settings = feeEvents(['permission/preset'],['sandbox/mode'],['approval/policy'],['session/end-seed'])
+  for (const events of [[],settings.slice(0,3),settings]) {
+    const cost = await zeroFeeRead(events)
+    assert.deepEqual([cost.total,cost.zeroReason,cost.hasRecords,cost.partial],[0,'no-request',false,false])
+  }
+  assert.equal((await zeroFeeRead(settings,{inherited:1})).total,null)
+  assert.equal((await zeroFeeRead(settings,{}, {uncachedInputTokens:10,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0})).total,null)
+  assert.equal((await zeroFeeRead(feeEvents(['user/message']))).total,null)
+  assert.equal((await zeroFeeRead(feeEvents(['session/end-seed',{inherited:true}]))).total,null)
+})
+
+function refusedTools() {
+  const config = {provider:'tencent-tokenhub',model:'kimi-k3.1-pro'}
+  const body = {type:'invalid_request_error',source:'client',code:'400002',request_id:'rid',
+    message:'The request parameter tools is invalid: tools.function.parameters.type is required and must be "object". Please fix the tool function schema.'}
+  const failure = {code:'INVALID_REQUEST',status:400,requestId:'rid',message:'400: '+JSON.stringify(body)}
+  const usage = {inputTokens:0,outputTokens:0,totalTokens:0}
+  const stream = [{type:'chunk',chunk:{type:'usage',usage}},{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure}}}]
+  const events = feeEvents(['request/header',{header:{config,tools:[]}}],['assistant/attempt',{turn:1,step:1,stream}])
+  return {events,body,failure,stream,config,usage}
+}
+
+test('zero fee estimate for the rejected TokenHub tool schema retains the missing receipt', async () => {
+  const {events} = refusedTools()
+  const cost = await zeroFeeRead(events)
+  assert.deepEqual([cost.total,cost.zeroReason,cost.partial,cost.requestTokensPartial],[0,'invalid-tools',true,true])
+  assert.deepEqual(cost.issues,['missing-usage'])
+  assert.equal(cost.settledAttempts,1)
+})
+
+test('zero fee never inferred from a generic error, incomplete stream, retry or conflicting evidence', async () => {
+  for (const change of [
+    x=>x.failure.status=408, x=>x.failure.code='TRANSPORT', x=>x.failure.requestId='other',
+    x=>x.failure.message='400: {', x=>x.failure.message='400: '+JSON.stringify({...x.body,code:'400003'}),
+    x=>x.failure.message='400: '+JSON.stringify({...x.body,source:'server'}),
+    x=>x.failure.message='400: '+JSON.stringify({...x.body,message:'invalid request'}),
+    x=>x.failure.message='400: '+JSON.stringify({...x.body,usage:{inputTokens:1}}),
+    x=>x.config.provider='other', x=>x.usage.reasoningTokens=12, x=>x.stream.shift(),
+    x=>x.stream.unshift({type:'chunk',chunk:{type:'text',text:'output'}}),
+    x=>x.events.push({...x.events[1],seq:2}), x=>x.events.push({...x.events[0],seq:2}),
+    x=>x.events.pop(), x=>x.events.push(...feeEvents(['compaction/start',{compactionId:'other'}])),
+  ]) {
+    const x = refusedTools()
+    change(x)
+    const cost = await zeroFeeRead(x.events)
+    assert.equal(cost.zeroReason,undefined,String(change))
+    assert.equal(cost.total,null,String(change))
+  }
+  const x = refusedTools()
+  Object.assign(x.usage,{inputTokens:10,totalTokens:10})
+  assert.ok((await zeroFeeRead(x.events)).total>0)
 })

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { diagnosticsProjection as projection } from '../lib/diagnostics.js'
 
 const event = (type, data, seq = 0, rest = {}) => ({ type, data, seq, time: 1000 + seq * 100, ...rest })
@@ -49,4 +49,28 @@ test('projection is bounded, does not retain content, and keeps identity for unr
   assert.equal(state.view.requests[0].output, 5)
   assert.strictEqual(projection.apply(state, event('step/end', { turn: 1, step: 1 })), state)
   assert.deepEqual(projection.stateSchema.parse(state), state)
+})
+
+test('a committed tool-result prune is counted once, without treating it as a summary', () => {
+  const data = { shadowedRange: { start: 5, end: 5 }, shadowedSeqs: [5], shadowedTokenCount: 8192 }
+  const prune = event('compaction/prune', data, 10)
+  const message = createMessage({ role: 'tool', toolCallId: 'a', source: { kind: 'tool' },
+    content: [{ type: 'text', text: 'only the short result' }] })
+  const replace = event('tool/result', { turn: 1, step: 1, message }, 11, {
+    surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 }, sourceEventSeqs: [5] })
+  const state = fold([prune, replace])
+  const [row] = state.view.compactions
+  assert.equal(row.status, 'completed')
+  assert.equal(row.kind, 'prune')
+  assert.equal(row.applied, true)
+  assert.equal(row.endSeq, 11)
+  assert.ok(row.afterTokens > 0 && row.afterTokens < data.shadowedTokenCount)
+  assert.equal(row.checkpointSeq, undefined)
+  assert.deepEqual(projection.stateSchema.parse(state), state)
+  const wrongRange = { ...replace, surfaceOp: { ...replace.surfaceOp, startSeq: 4 } }
+  for (const other of [wrongRange, { ...replace, seq: 12 }, { ...replace, surfaceOp: 'append' }]) {
+    assert.equal(fold([prune, other]).view.compactions[0].status, 'unapplied')
+  }
+  const claimed = event('compaction/summary', { ...data, compactionId: 'c' }, 10)
+  assert.equal(fold([start('c'), claimed, replace]).view.compactions[0].applied, false)
 })

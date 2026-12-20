@@ -68,4 +68,44 @@ test('0.3 host admits the shipped package and replays each pressure cut without 
   assert.deepEqual(history(1), points.slice(0, 1))
   assert.equal(history(0)[0].tokens, null)
   assert.throws(() => pressureHistory(ctx.sessionProjections, observation, 3, AbortSignal.abort()), { name: 'AbortError' })
+  if (installed.version === '0.3.0-rc.4') await t.test('live display reuses only unchanged text and reprices attachments', async t => {
+    const { ArraySessionData } = await fromHost('@deepseek-ai/dsh-session-data')
+    const { SessionStore } = await fromHost('@deepseek-ai/dsh-session-store')
+    const { SessionQueryEngine } = await fromHost('@deepseek-ai/dsh-session-query')
+    const { createUserMessage } = await fromHost('@deepseek-ai/dsh-llm')
+    const { default: Inspector } = await import(pathToFileURL(resolve(dir, 'lib/inspector.js')).href)
+    const runtime = new Context()
+    t.after(() => runtime.fiber.dispose())
+    for (const plugin of [SessionDataService, SessionStore, SessionProjectionRegistry, TokenMeter, SessionQueryEngine, Inspector]) {
+      await runtime.plugin(plugin)
+    }
+    const header = { type: 'session', version: 4, id: 'session-8dc18bd0-1140-4df2-a83e-3030bdcb7d2c',
+      createdAt: 1, cwd: dir, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' }
+    const session = runtime.sessions.prepare(new ArraySessionData({ header, events: [], inheritedEventCount: 0 },
+      runtime.sessionData), { mode: 'create' })
+    runtime.sessions.enter(session)
+    await runtime.sessions.announce(session)
+    const route = { provider: 'local', model: 'fixture' }
+    session.append('request/header', { header: { config: { ...route, maxTokens: 100 } }, reason: 'initial' })
+    session.append('request/context', { ...route, contextWindow: 64000 })
+    const addUser = block => session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [block] }), { surfaceOp: 'append' })
+    addUser({ type: 'text', text: 'first' })
+    const read = (offset = 0) => runtime.contextInspector.inspect({ sessionId: session.id, atSeq: null, category: 'all',
+      offset, search: '', sort: 'size', archived: false }, signal)
+    const meter = t.mock.method(TokenMeter.prototype, 'measure')
+    const first = await read()
+    assert.ok(first.admission.tokens > 0)
+    assert.deepEqual((await read(50)).admission, first.admission)
+    assert.equal(meter.mock.callCount(), 1)
+    addUser({ type: 'text', text: 'second'.repeat(300) })
+    const next = await read()
+    assert.equal(next.admission.logRevision, first.admission.logRevision + 1)
+    assert.ok(next.admission.tokens > first.admission.tokens)
+    assert.equal(meter.mock.callCount(), 2)
+    addUser({ type: 'image', attachment: { attachmentId: 'a'.repeat(64), mediaType: 'image/png', bytes: 200, width: 20, height: 10 } })
+    const withImage = await read()
+    assert.ok(withImage.rows.some(r => r.images === 1))
+    await read()
+    assert.equal(meter.mock.callCount(), 4)
+  })
 })

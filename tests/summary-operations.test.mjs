@@ -59,6 +59,87 @@ async function grantCurrent(ops) {
   await ops.grant('subject', status.authorizationToken)
 }
 
+test('operations: duplicate rescue identities and inconsistent final phases stop recovery on reopen', async () => {
+  const call = (cycle, extra = {}) => {
+    const operation = { operationId: 'rescue-' + cycle, sessionId: 'subject', requestHash: hash('h'), routeHash: hash('r'),
+      sourceHash: hash('s'), sourceWatermark: cycle, cycleWatermark: cycle, cycle, ordinal: 1, purpose: 'recovery',
+      trigger: 'manual', reissue: false, claimedAt: 1, phase: 'recorded', authorizationId: 'token-' + cycle,
+      compactionId: 'compact-' + cycle, ...extra }
+    return [hash(JSON.stringify(['subject', String(cycle)])), { operation, expiresAt: 5, acceptedUnknownCost: true, confirmationHash: hash('c') }]
+  }
+  const open = rows => SummaryOperations.open({ async open() {
+    return { table: name => ({ entries: () => name === 'calls' ? rows : [] }), async close() {} }
+  } })
+  const ok = await open([call(1), call(2, { phase: 'committed', settledAt: 2 })])
+  assert.equal(ok.allRecords('subject').length, 2)
+  await ok.close()
+  for (const change of [{ operationId: 'rescue-1' }, { authorizationId: 'token-1' }, { phase: 'committed' }, { settledAt: 2 }]) {
+    await assert.rejects(open([call(1), call(2, change)]), /急救|压缩调用记录|授权/u)
+  }
+})
+
+test('operations: repeating an identical link does not rewrite a durable row, conflicting links still fail', async t => {
+  const h = await harness(t), ops = await h.boot()
+  const row = await ops.claim(input())
+  let puts = 0
+  h.intercept(() => { puts++ })
+  await ops.bind('subject', row.operationId, { compactionId: row.compactionId })
+  await ops.bind('subject', row.operationId, { attemptId: 'once' })
+  await ops.bind('subject', row.operationId, { attemptId: 'once', compactionId: row.compactionId })
+  await assert.rejects(ops.bind('subject', row.operationId, { attemptId: 'other' }), /身份/u)
+  assert.equal(puts, 1)
+  await h.stop()
+  assert.equal((await h.boot()).records('subject')[0].attemptId, 'once')
+})
+
+test('operations: durable views isolate sessions and nested diagnostics before and after restart', async t => {
+  const h = await harness(t), ops = await h.boot()
+  const a = await ops.claim(input('same', { sessionId: 'a' }))
+  const b = await ops.claim(input('same', { sessionId: 'b' }))
+  const before = ops.records('a')
+  await ops.describe('a', a.operationId, { finish: 'stop', chars: 321, outputHash: hash('response'), elapsedMs: 8, totalMs: 12 })
+  await ops.settle('a', a.operationId, 'committed')
+  await ops.recordPhysicalProof('a', a.operationId, true)
+  assert.equal(before[0].phase, 'recorded')
+  assert.equal(before[0].diagnostic, undefined)
+  function check(current) {
+    const rows = current.allRecords('a')
+    assert.deepEqual(rows.map(row => row.operationId), [a.operationId])
+    assert.equal(rows[0].phase, 'committed')
+    assert.equal(rows[0].usageComplete, true)
+    assert.throws(() => { rows[0].diagnostic.chars = 0 }, TypeError)
+    rows.pop()
+    assert.equal(current.records('a')[0].diagnostic.chars, 321)
+    assert.deepEqual(current.records('b').map(row => [row.operationId, row.phase]), [[b.operationId, 'recorded']])
+    assert.deepEqual(current.records('c'), [])
+  }
+  check(ops)
+  h.intercept(() => { throw new Error('write refused') })
+  await assert.rejects(ops.settle('b', b.operationId, 'committed'), /write refused/)
+  check(ops)
+  await h.stop()
+  check(await h.boot())
+})
+
+test('operations: untyped metadata cannot change the owning session, call or charge state', async t => {
+  const h = await harness(t), ops = await h.boot()
+  const row = await ops.claim(input())
+  await ops.bind('subject', row.operationId, { attemptId: 'attempt-1', sessionId: 'other', phase: 'committed' })
+  assert.equal(ops.records('subject')[0]?.attemptId, 'attempt-1')
+  assert.equal(ops.records('subject')[0]?.phase, 'recorded')
+  await ops.settle('subject', row.operationId, 'known_failed_unapplied',
+    { reasonCode: 'failed', operationId: 'wrong', sessionId: 'other', authorizationId: 'wrong' })
+  await h.stop()
+  const reopened = await h.boot()
+  assert.deepEqual(reopened.records('other'), [])
+  const [stored] = reopened.records('subject')
+  assert.equal(stored.operationId, row.operationId)
+  assert.equal(stored.phase, 'known_failed_unapplied')
+  assert.equal(stored.reasonCode, 'failed')
+  assert.equal(stored.authorizationId, undefined)
+  assert.equal(reopened.preview(input()).available, false)
+})
+
 test('operations: read-only preview accounts for pending calls and two disjoint segments share one cycle', async t => {
   const h = await harness(t), ops = await h.boot()
   assert.deepEqual(ops.preview(input()), { available: true })
@@ -134,6 +215,7 @@ test('operations: committed changed-strategy recovery links one unknown across c
   await grantCurrent(ops)
   const recovery = await ops.claim(changedStrategy())
   assert.equal(recovery.recoveryFor, original.operationId)
+  assert.throws(() => recovery.recoveryForIds.pop(), TypeError)
   await ops.settle('subject', recovery.operationId, 'committed')
   assert.equal(ops.records('subject')[0].phase, 'unknown_interrupted', 'recovery does not rewrite the original uncertain outcome')
   assert.equal(ops.records('subject')[1].recoveryFor, original.operationId)
@@ -281,9 +363,30 @@ test('operations: one explicit recovery can migrate a bounded group of 33 legacy
     routeHash: hash('route-compact'), strategyHash: hash('strategy-compact'), purpose: 'recovery',
     compactionId: 'compact-legacy-group', recoveryFrom: target })
   assert.equal(recovery.riskAcceptedOriginIds?.length, 33)
+  assert.throws(() => { ops.records('subject').at(-1).riskAcceptedOriginIds[0] = 'changed' }, TypeError)
   await ops.settle('subject', recovery.operationId, 'committed')
   assert.equal(ops.records('subject').length, 1, 'the bounded migration uses one paid recovery call')
   assert.equal(ops.recoveryStatus('subject', legacy).available, false)
+})
+test('operations: group verification indexes legacy identities once and refuses incomplete or unrelated risk keys', async t => {
+  const h = await harness(t), ops = await h.boot()
+  const legacy = Array.from({ length: 256 }, (_, i) => ({ sessionId: 'subject', requestHash: hash('legacy-' + i),
+    sourceWatermark: i + 1, freshTokens: 20000, minNewTokens: 1000, purpose: 'summary', cycle: i + 1, ordinal: 1, claimedAt: 1 }))
+  const current = input('latest', { legacy, sourceStart: 0, sourceEnd: 300, sourceWatermark: 300, freshTokens: 20000 })
+  await assert.rejects(ops.claim(current), /未知/u)
+  await grantCurrent(ops)
+  const target = ops.recoveryTarget(current)
+  const probe = recoveryFrom => ops.preview({ ...current, requestHash: hash('changed'), purpose: 'recovery', recoveryFrom,
+    routeHash: hash('route-compact'), strategyHash: hash('strategy-compact'), compactionId: 'manual' })
+  let accesses = 0
+  const counted = target.additionalOrigins.map(ref => ({ ...ref, get legacyCycle() { accesses++; return ref.legacyCycle } }))
+  assert.equal(probe({ ...target, additionalOrigins: counted }).available, true)
+  assert.ok(accesses < legacy.length * 20, 'repeated legacy scans: ' + accesses)
+  assert.equal(probe({ ...target, additionalOrigins: counted.slice(1) }).available, false)
+  assert.equal(probe({ ...target, riskAcceptedOriginIds: [...target.riskAcceptedOriginIds, 'foreign'] }).available, false)
+  assert.equal(probe({ ...target, additionalOrigins: [...counted, counted[0]] }).available, false)
+  assert.equal(probe({ ...target, sourceWatermark: 9 }).available, false)
+  assert.equal(ops.allRecords('subject').length, 0, 'preview does not consume the authorization')
 })
 test('operations: explicit grant is read-only until mutation, then one atomic permit consumes it under concurrency and restart', async t => {
   const h = await harness(t); let ops = await h.boot()

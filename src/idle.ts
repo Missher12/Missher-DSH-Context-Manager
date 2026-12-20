@@ -10,7 +10,7 @@ import type {} from '@deepseek-ai/dsh-api-session-controller/types'
 import type {} from './index.ts'
 import type { IdleStatus } from './idle-types.ts'
 import type { IdleEligibility } from './idle-store.ts'
-import { deadlineLimits, transactionTotalMs, type Policy } from './policy.ts'
+import { deadlineLimits, type Policy } from './policy.ts'
 import { SummaryDeadline } from './summary-deadline.ts'
 
 interface Entry {

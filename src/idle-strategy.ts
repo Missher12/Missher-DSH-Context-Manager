@@ -1,9 +1,10 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isOfficialDeepSeek, modelPrice, nextPeriodChange, periodAt, type PricingStatus, type TokenRates } from './deepseek-period.ts'
+import { recentReplay, warmPrefix } from './cache-window.ts'
 import type { WorkingPlan } from './working-set.ts'
 
 type Route = { provider: string; model: string }
-export type IdleDecision = { action: 'now' } | { action: 'skip'; reason: 'low_gain' | 'cache_cost' }
+export type IdleDecision = { action: 'now' } | { action: 'skip'; reason: 'low_gain' | 'cache_cost' | 'warm_prefix' | 'recent_replay' }
   | { action: 'defer'; dueAt: number }
 
 const count = (n: number | undefined): n is number => n !== undefined && Number.isSafeInteger(n) && n >= 0
@@ -11,6 +12,8 @@ const horizon = 4
 export const idleSkipReasons = {
   low_gain: '空间充足，预计腾出的空间很少',
   cache_cost: '空间充足，预计暂时省不回摘要费用',
+  warm_prefix: '空间充足，保留最近可复用的上下文',
+  recent_replay: '刚恢复任务，暂不重复压缩',
 }
 
 export const nearAdmission = (pressure: number, admission: number) => pressure >= admission * 0.8
@@ -58,17 +61,38 @@ export function idleDecision(plan: WorkingPlan, route: Route, pricing: PricingSt
   // Net gain already accounts for a full checkpoint plus its framing.
   const gain = plan.before - plan.estimatedAfter
   if (gain < Math.min(32768, plan.admission * 0.03)) return { action: 'skip', reason: 'low_gain' }
-  if (!isOfficialDeepSeek(route) || !pricing?.checkedAt || pricing.checkedAt > now
+  const restored = recentReplay(events, route, now, plan)
+  const pause = { action: 'skip', reason: 'recent_replay' } as const
+  const warm = warmPrefix(events, route, now)
+  // Count only the unchanged recent tail that lies inside the smallest of
+  // four observed cache reads. All fixed/unknown overhead is charged first.
+  const exposed = warm ? Math.max(0, Math.min(plan.retainedTokens, warm.covered - (plan.before - plan.retainedTokens))) : 0
+  const preserve = { action: 'skip', reason: 'warm_prefix' } as const
+  if (!isOfficialDeepSeek(route)) {
+    if (restored) return pause
+    // A gateway has no verified price. Keep a hot suffix only if a single
+    // rebuild would displace substantially more than four steps of new input.
+    return warm && exposed >= 8192 && exposed > 2 * warm.misses ? preserve : nowDecision
+  }
+  if (!pricing?.checkedAt || pricing.checkedAt > now
     || now - pricing.checkedAt > 36 * 3600000 || pricing.tariff.since > now) return nowDecision
   const { tariff, calendars } = pricing
   const price = modelPrice(route.model, now, [tariff])
   const period = periodAt(now, tariff.rule, calendars)
   if (!price || period === 'unknown') return nowDecision
+  if (restored) return pause
   const dueAt = period === 'peak' ? nextPeriodChange(now, tariff.rule, calendars) : null
   const cheaper = dueAt !== null && dueAt > now && dueAt - now <= 6 * 3600000
     && periodAt(dueAt, tariff.rule, calendars) === 'offpeak'
     && price.offpeak.input < price.input && price.offpeak.output <= price.output && price.offpeak.cache <= price.cache
   const rates = cheaper || period === 'offpeak' ? price.offpeak : price
+  // Even with a free summary, the first replay can cost more than the
+  // projected reads it saves. Do not require a prior paid summary to see it.
+  if (warm && exposed >= 8192) {
+    const replay = exposed * (rates.input - rates.cache)
+    const saved = gain * horizon * (rates.cache * warm.hit + rates.input * (1 - warm.hit))
+    if (replay > saved * 1.5) return preserve
+  }
   const costs = idleEconomics(plan, route, rates, events)
   // Require a margin for estimation error. Large releases are useful even if
   // subsequent cached calls would take longer to recoup the summary fee.

@@ -1,5 +1,5 @@
 /** Structure is validated; semantic fidelity still requires evidence and task-level evaluation. */
-import { z } from 'zod'
+import * as z from 'zod'
 const text = z.string().min(1).max(64000).refine(value => value.trim().length > 0)
 const items = z.array(text).max(100)
 const schema = z.object({ goal: text, constraints: items, completed: items, pending: items, evidence: items, next: text, uncertainties: items }).strict()
