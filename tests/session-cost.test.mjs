@@ -288,26 +288,39 @@ test('mixed reports keep complete-input ratios and exact period boundaries even 
 const hub = { provider: 'tencent-tokenhub', model: 'deepseek-v4.1-flash-1214' }
 const thursday = Date.parse('2026-12-17T09:00:00+08:00')
 const pi = { inputTokens: 10_000, cacheReadTokens: 90_000, outputTokens: 2000, totalTokens: 102000 }
-const bill = (usage, route = hub, time = thursday) => attribution([message(0, time, 1, 1, usage, route)])
+const bill = (usage, route = flash, time = thursday) => attribution([message(0, time, 1, 1, usage, route)])
 
-test('TokenHub uses its own Guangzhou list price, weekdays and historical version, independent of direct tariff updates', () => {
+test('only official routes get rates, even on historical rows with an embedded third-party quote', () => {
   const rate = { cache: 50, input: 50, output: 50 }, pair = { peak: rate, offpeak: rate }
-  const overrides = [{ since: thursday - 1, rule: { from: 1, to: 1, windows: [[0, 5]] }, flash: pair, pro: pair }]
-  const data = attribution([message(0, thursday, 1, 1, pi, hub),
-    message(1, thursday + 2 * 86400000, 1, 2, pi, { ...hub, model: 'deepseek-v4.1-flash-1017' }),
-    message(2, thursday, 2, 1, used, flash)], { tariffs: overrides })
-  const c = estimateSessionCost(data)
-  assert.equal(c.tokenHub, 0.0396 + 0.0198)
-  assert.ok(Math.abs(c.total - 5.1594) < 1e-10)
-  assert.equal(c.partial, false)
-  assert.deepEqual(estimateRequestReferenceCost(data.requests[0], false, overrides), { total: 0.0396, partial: false })
-  assert.equal(estimateRequestReferenceCost(data.requests[1]).total, 0.0198)
-  assert.equal(sessionUsageReadoutSchema().parse({ ...c, sessionId:'sess-a', sampledAt:thursday, status:'ready' }).tokenHub, c.tokenHub)
-  for (const route of [{ ...hub, provider:'proxy' }, { ...hub, model:hub.model+'-test' }, { ...hub, provider:'deepseek-account' }]) {
-    assert.equal(estimateSessionCost(bill(pi, route)).total, null)
-    assert.equal(estimateRequestReferenceCost(bill(pi, route).requests[0]).total, null)
+  const tariffs = [{ since: thursday - 1, rule: { from: 1, to: 1, windows: [[0, 5]] }, flash: pair, pro: pair }]
+  for (const provider of ['tencent-tokenhub','tencent-tokenplan','tokenhub','tokenplan','proxy','deepseek-official-proxy','deepseek-account ']) {
+    const route = { ...flash, provider }
+    const data = attribution([message(0,thursday,1,1,pi,route)], {tariffs})
+    const row = { ...data.requests[0], referenceCost:{total:10, partial:false} }
+    assert.deepEqual(estimateRequestReferenceCost(row, true, tariffs), { total:null, partial:true })
+    const group = data.costUsage[0]
+    assert.deepEqual([group.period, group.price, group.tariffSince], ['unknown',null,null])
+    const cost = estimateSessionCost(data)
+    assert.deepEqual([cost.peak,cost.offpeak,cost.total,cost.requestTokens], [null,null,null,102000])
+    assert.equal(cost.requestTokensPartial,false)
+    assert.ok(!('tokenHub' in cost) && !('fixed' in cost))
+    assert.equal(estimateSessionCost(bill({inputTokens:0,outputTokens:0,totalTokens:0},route)).total,null)
   }
-  assert.equal(estimateSessionCost(bill(pi, hub, Date.parse('2026-11-01'))).total, null)
+  const data = attribution([message(0,thursday,1,1,pi,hub),
+    message(1,thursday,1,2,pi,flash),message(2,thursday,1,3,pi,{...flash,provider:'tokenplan'}),
+    message(3,thursday,1,4,used,{...flash,provider:'deepseek-official'})], {tariffs})
+  const cost=estimateSessionCost(data)
+  assert.equal(cost.total,10.2)
+  assert.equal(cost.requestTokens,408000)
+  assert.equal(cost.partial,true)
+  assert.deepEqual(sessionUsageReadoutSchema().parse({...cost,sessionId:'route',sampledAt:thursday,status:'ready'}).total,10.2)
+})
+
+test('conflicting partial route metadata cannot inherit an official quote', () => {
+  const events = [header(0,thursday),message(1,thursday,1,1,pi,{provider:'tencent-tokenhub'})]
+  assert.equal(estimateSessionCost(attribution(events)).total,null)
+  const other = [header(0,thursday),message(1,thursday,1,1,pi),header(2,thursday,'tokenplan'),message(3,thursday,1,1,pi)]
+  assert.equal(estimateSessionCost(attribution(other)).total,null)
 })
 
 test('restore omitted zero cache buckets only from a balanced full-call total', () => {
@@ -336,29 +349,28 @@ test('legacy message can use its own matching final receipt, never a conflicting
   assert.equal(read({outputTokens:2000,totalTokens:102001}).partial, true)
 })
 
-test('TokenHub fixed rates are not peak charges, unknown cache-write duration is never guessed', () => {
-  for (const [model, expected] of [['minimax-m4',0.117],['glm-5.4',0.316],['kimi-k3.1-pro',0.383]]) {
-    const data = bill(pi,{...hub,model})
-    const c = estimateSessionCost(data)
-    assert.equal(c.fixed, expected)
-    assert.equal(c.total, expected)
-    assert.equal(c.peak, null)
-    assert.equal(c.offpeak, null)
-    assert.equal(c.partial, false)
-    assert.equal(estimateRequestReferenceCost(data.requests[0]).total, expected)
+test('third-party models keep tokens and never contribute a fixed price', () => {
+  for (const model of ['minimax-m4','glm-5.4','kimi-k3.1-pro','deepseek-v4.1-flash-1017','deepseek-v4.1-flash-1214']) {
+    const data = bill({...pi,cacheWriteTokens:500,totalTokens:102500},{...hub,model})
+    const cost = estimateSessionCost(data)
+    assert.equal(cost.requestTokens,102500)
+    assert.deepEqual([cost.total,cost.peak,cost.offpeak],[null,null,null])
+    assert.equal(estimateRequestReferenceCost(data.requests[0]).total,null)
   }
-  const k = estimateSessionCost(bill({...pi, cacheWriteTokens:500,totalTokens:102500},{...hub,model:'kimi-k3.1-pro'}))
-  assert.equal(k.total, 0.383)
-  assert.ok(k.issues.includes('cache-write'))
 })
 
-test('TokenHub summary receipts count once and zero error placeholders cannot cover missing settlements', () => {
-  const s = compact('hub', thursday, pi)
-  Object.assign(s.data, hub)
-  const result = estimateSessionCost(attribution([s,s], {summary:ledger}))
-  assert.equal(result.summary.cost,0.0396)
-  assert.equal(result.total,0.0396)
-  assert.equal(result.partial,false)
+test('third-party summary, missing receipts and rejected calls cannot create a charge or a zero', () => {
+  const s=compact('hub',thursday,pi)
+  Object.assign(s.data,hub)
+  const result=estimateSessionCost(attribution([s,s],{summary:ledger}))
+  assert.equal(result.summary.cost,null)
+  assert.equal(result.summary.tokens,102000)
+  assert.equal(result.total,null)
+  const mixed=estimateSessionCost(attribution([s,compact('official',thursday),message(1,thursday,1,1,used,flash)]))
+  assert.equal(mixed.total,0.0792)
+  assert.equal(mixed.summary.cost,0.0396)
+  assert.equal(mixed.summary.tokens,204000)
+  assert.equal(mixed.partial,true)
   const fail = { type:'assistant/attempt', seq:1, time:thursday, data:{turn:1,step:1,stream:[
     {type:'chunk',time:thursday,chunk:{type:'usage',usage:{inputTokens:0,outputTokens:0,totalTokens:0}}},
     {type:'chunk',time:thursday,chunk:{type:'finish',reason:{kind:'error'}}}
@@ -369,17 +381,17 @@ test('TokenHub summary receipts count once and zero error placeholders cannot co
   assert.equal(estimateSessionCost(bill({inputTokens:0,outputTokens:0,totalTokens:0})).total,0)
 })
 
-test('Guangzhou reference separates the weekday rule from DeepSeek holidays and uses request start at noon', () => {
+test('only official rates use DeepSeek holidays and request start at noon', () => {
   const holiday = Date.parse('2027-01-01T10:00:00+08:00')
-  assert.equal(estimateSessionCost(bill(pi, hub, holiday)).peak,0.0396)
+  assert.equal(estimateSessionCost(bill(pi, hub, holiday)).peak,null)
   assert.equal(estimateSessionCost(bill(used, flash, holiday)).offpeak,0.0198)
   const noon = thursday + 3*60*60*1000
-  const row = message(0,noon+100,1,1,pi,hub)
+  const row = message(0,noon+100,1,1,pi,flash)
   row.data.stream = [{type:'chunk', time:noon-100,chunk:{type:'text'}}]
   const c = estimateSessionCost(attribution([row]))
   assert.equal(c.peak,0.0396)
   assert.equal(c.crossedPeriod,true)
-  assert.equal(estimateSessionCost(bill(pi,hub,noon)).offpeak,0.0198)
+  assert.equal(estimateSessionCost(bill(pi,flash,noon)).offpeak,0.0198)
 })
 
 test('an explicitly reported zero attempt is distinct from an error placeholder', () => {
@@ -387,7 +399,7 @@ test('an explicitly reported zero attempt is distinct from an error placeholder'
     {type:'chunk',time:thursday,chunk:{type:'usage',usage:{inputTokens:0,outputTokens:0,totalTokens:0}}},
     {type:'chunk',time:thursday,chunk:{type:'finish',reason:{kind:'stop'}}}
   ]}}
-  const cost=estimateSessionCost(attribution([header(0,thursday,hub.provider,hub.model),attempt]))
+  const cost=estimateSessionCost(attribution([header(0,thursday,flash.provider,flash.model),attempt]))
   assert.equal(cost.total,0)
   assert.equal(cost.partial,false)
 })

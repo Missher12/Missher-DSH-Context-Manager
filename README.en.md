@@ -2,7 +2,7 @@
 
 **Supports DSH prerelease [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4), and retains support for 0.3.0-rc.3 and rc.2.**
 
-Version 1.0.19 improves historical fee estimates. Empty sessions show ¥0.00, and branches count only their own requests. The context view reuses parsed history to reduce repeated work in long sessions.
+Version 1.1.0 limits peak and off-peak indicators and cost estimates to official DeepSeek routes. Mixed sessions show only the official subtotal. Token and context statistics still cover all routes.
 
 If the latest task, system instructions or attachments are too large and no history can be safely compacted, the plugin keeps the original task and stops the request. Shorten the input, reduce attachments or choose a model with a larger context window.
 
@@ -10,7 +10,7 @@ If the latest task, system instructions or attachments are too large and no hist
 
 **Quality compaction that keeps long conversations moving.**
 
-[中文](./README.md) · English · [Download / Releases](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.19) · [Feedback](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
+[中文](./README.md) · English · [Download / Releases](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.1.0) · [Feedback](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
 
 ![Context overview: capacity, trends, compaction results and summary](./docs/images/context-compaction-overview.png)
 
@@ -26,13 +26,9 @@ Summary requests can combine repeated log lines or refer to identical tool outpu
 
 ## Session cost
 
-Official DeepSeek routes show the current period and an estimated session cost. An asterisk marks a partial estimate. Select the amount for details and rates.
+Only `deepseek-official` and `deepseek-account` use the official schedule and rates. TokenHub, TokenPlan and other third-party routes are excluded even if the model names match. An excluded request has no estimate and does not count as a zero-cost call.
 
-Branch fees exclude inherited calls. The estimate uses the recorded model and route. Matching summary receipts and ledger entries count once.
-
-Sessions with only setup events show ¥0.00. When Tencent Cloud rejects the only request for an invalid tool schema and reports no output or usage, the estimate shows approximately ¥0.00 with an asterisk. Timeouts and network failures still have unknown usage. Check the provider bill for actual charges.
-
-For `tencent-tokenhub`, the estimate uses [Tencent Cloud Guangzhou online list rates](https://cloud.tencent.com/document/product/1823/130055) for Flash 1214, Flash 1017, MiniMax M4, GLM-5.4 and Kimi K3.1 Pro from December 17, 2026 Beijing time. The December 18 reference is separate from daily DeepSeek updates. Check the route against your region and plan. Discounts, subscriptions and cache writes of unknown duration are excluded.
+Each request and compaction summary uses its recorded route and historical rate. Branches exclude inherited requests. A summary and its matching ledger entry count once. An asterisk marks an incomplete estimate. Refer to the provider bill for actual charges.
 
 While DSH runs, the plugin checks [DeepSeek’s public pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) once per Beijing day for peak hours and Flash and Pro rates. It catches up at launch. If verification fails, it keeps the previous rules and retries in an hour. Changes apply to estimates from verification onward. The provider’s bill is authoritative.
 
@@ -66,7 +62,7 @@ Viewing and local checks make no model calls. Generating a summary incurs model 
 
 ## Start in three steps
 
-1. Download the [1.0.19 installation package](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.0.19/missher-dsh-context-manager-1.0.19.tgz).
+1. Download the [1.1.0 installation package](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.1.0/missher-dsh-context-manager-1.1.0.tgz).
 2. Once current tasks finish, install and enable it in the **DSH plugin manager**. Quit DSH normally and reopen it to load the new compaction module.
 3. Adjust the policy in **Settings → Context Manager** and inspect results in the session's **Context** view.
 

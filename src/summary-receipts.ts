@@ -1,7 +1,6 @@
 import type { SummaryStats } from './summary-ledger.ts'
 import type { OperationRow } from './summary-operations.ts'
 import type { PricedSample, SummaryReference } from './efficiency.ts'
-import { hubPrice } from './reference-price.ts'
 
 type Attempt = SummaryStats['recent'][number]
 export type SummaryEvidence = Attempt & { routeHash?: string }
@@ -52,10 +51,8 @@ export function reconcileSummaries(calls: Map<string, PricedSample>, ledger: Sum
       const other = calls.get(r.compactionId)
       return other?.provider !== route.provider || other.model !== route.model
     })) continue
-    // Ledger input is cache-inclusive. TokenHub Flash has only hit/miss
-    // input prices and pi-ai omits a zero cache write. Never guess a TTL.
-    const hub = hubPrice(route, row.startedAt)
-    const write = row.cacheWrite ?? (hub && !hub.fixed ? 0 : null)
+    // Ledger input includes cache hits. A missing write bucket is not a confirmed zero.
+    const write = row.cacheWrite
     if (write === null || row.input < row.cacheRead + write) continue
     calls.set(id, { provider: route.provider, model: route.model, routeKnown: true, suspect: false,
       time: row.endedAt, priceTime: row.startedAt, sample: { uncachedInput: row.input - row.cacheRead - write,

@@ -494,7 +494,7 @@ test('immutable text rows survive an append, but projections, archived flags and
 })
 
 test('session fee excludes the inherited prefix and its host totals, retaining only branch settlements', async () => {
-  const route = { provider:'tencent-tokenhub',model:'deepseek-v4.1-flash-1214' }
+  const route = { provider:'deepseek-account',model:'deepseek-flash' }
   const events = [1000,500].map((inputTokens,seq)=>({type:'assistant/message',seq,time:Date.parse('2026-12-18T09:30:00+08:00'),
     data:{ turn:seq,step:1,message:{ source:route },usage:{inputTokens,outputTokens:5,totalTokens:inputTokens+5} } }))
   const f = await service(events,{ values:{ tokenUsage:{uncachedInputTokens:1500,outputTokens:10,cacheReadTokens:0,cacheWriteTokens:0} } },{inherited:1})
@@ -510,7 +510,7 @@ test('session fee excludes the inherited prefix and its host totals, retaining o
 })
 
 test('summary recovery requires a unique failed call, a same-session route match and no recorded receipt for it', async () => {
-  const route = { provider:'tencent-tokenhub',model:'deepseek-v4.1-flash-1214' }
+  const route = { provider:'deepseek-account',model:'deepseek-flash' }
   const time = Date.parse('2026-12-18T09:30:00+08:00'), events=[]
   const add = (type,compactionId,data={})=>events.push({type,seq:events.length,time,data:{compactionId,turn:null,...data}})
   const usage = {inputTokens:1000,cacheReadTokens:500,outputTokens:100,totalTokens:1600}
@@ -518,7 +518,7 @@ test('summary recovery requires a unique failed call, a same-session route match
   add('compaction/start','a');add('compaction/summary','a',receipt);add('compaction/end','a')
   add('compaction/start','b');add('compaction/end','b')
   const recent = ['a','b'].map((compactionId,i)=>({id:'id-'+i,compactionId,startedAt:time,endedAt:time+10,status:i?'failed':'generated',
-    input:1500,cacheRead:500,cacheWrite:null,output:100}))
+    input:1500,cacheRead:500,cacheWrite:0,output:100}))
   const stats = {attempts:2,unknownAttempts:0,input:3000,cacheRead:1000,cacheWrite:0,output:200,recent}
   const ops = recent.map((r,i)=>({sessionId:'trial',attemptId:r.id,compactionId:r.compactionId,routeHash:'a'.repeat(64),
     phase:i?'known_failed_unapplied':'committed',purpose:'summary',usageComplete:true,physicalEnded:true}))
@@ -590,11 +590,11 @@ function refusedTools() {
   return {events,body,failure,stream,config,usage}
 }
 
-test('zero fee estimate for the rejected TokenHub tool schema retains the missing receipt', async () => {
+test('rejected TokenHub schema keeps its missing receipt without any fee', async () => {
   const {events} = refusedTools()
   const cost = await zeroFeeRead(events)
-  assert.deepEqual([cost.total,cost.zeroReason,cost.partial,cost.requestTokensPartial],[0,'invalid-tools',true,true])
-  assert.deepEqual(cost.issues,['missing-usage'])
+  assert.deepEqual([cost.total,cost.zeroReason,cost.partial,cost.requestTokensPartial],[null,undefined,true,true])
+  assert.deepEqual(cost.issues,['missing-usage','unknown-route'])
   assert.equal(cost.settledAttempts,1)
 })
 
@@ -618,5 +618,7 @@ test('zero fee never inferred from a generic error, incomplete stream, retry or 
   }
   const x = refusedTools()
   Object.assign(x.usage,{inputTokens:10,totalTokens:10})
+  assert.equal((await zeroFeeRead(x.events)).total,null)
+  x.config.provider='deepseek-official';x.config.model='deepseek-flash'
   assert.ok((await zeroFeeRead(x.events)).total>0)
 })

@@ -377,7 +377,6 @@ export class ContextInspector extends TypertRemoteService {
         const config = lastHeader?.type === 'request/header' ? lastHeader.data.header.config : undefined
         const provider = config?.provider ?? request?.provider ?? null
         const model = config?.model ?? request?.model ?? null
-        const noUsage = !attribution.cost.hasRecords && summaryTokens === 0 && summaryCoverage === 'complete'
         return {
           sessionId: member.id, name: member.name, role: member.role, phase: member.phase, status: 'ready' as const,
           cutSeq: observation.cursor, provider, model,
@@ -393,8 +392,8 @@ export class ContextInspector extends TypertRemoteService {
           summaryTokens, summaryAttempts: stats?.attempts ?? (summaryCoverage === 'complete' ? 0 : null),
           summaryUnknownAttempts: stats?.unknownAttempts ?? (summaryCoverage === 'complete' ? 0 : null),
           summarySince: stats?.since ?? null, summaryCoverage, maintenanceSuspects,
-          totalTokens, tokensPartial, referenceCost: noUsage ? 0 : attribution.cost.total,
-          costPartial: !noUsage && (attribution.cost.partial || attribution.cost.total === null || summaryCoverage !== 'complete'),
+          totalTokens, tokensPartial, referenceCost: attribution.cost.total,
+          costPartial: attribution.cost.partial || attribution.cost.total === null || summaryCoverage !== 'complete',
         } satisfies TeamUsageMemberReadout
       }))
       const aggregate = aggregateTeamUsage(rows.map(row => ({ status: row.status, totalTokens: row.totalTokens,

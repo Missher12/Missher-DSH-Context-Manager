@@ -322,6 +322,13 @@ test('tariff indicator shares the picker default without history or usage and fo
     assert.ok(document.querySelector('.cmi-peak'), 'pending switch keeps the currently displayed model')
     await publish({ pending: null, error: 'selection failed' })
     assert.ok(document.querySelector('.cmi-peak'), 'failed switch keeps the accepted selection')
+    for (const provider of ['tencent-tokenhub','tencent-tokenplan','tokenhub','tokenplan','custom']) {
+      for (const model of ['deepseek-flash','deepseek-v4.1-flash-1214','kimi-k3.1-pro']) {
+        await select({provider,model})
+        assert.equal(document.querySelector('.cmi-peak'),null)
+        assert.equal(document.querySelector('[role="dialog"]'),null)
+      }
+    }
     await select({ provider: 'third-party', model: 'deepseek-flash' })
     assert.equal(document.querySelector('.cmi-peak'), null, 'same model name on third-party route is not official')
     await publish({ pending: { provider: 'deepseek-account', model: 'deepseek-v4-pro' } })
@@ -837,11 +844,10 @@ test('compact price indicator reads before opening, refreshes and isolates retri
     await refreshCost({ ...empty, total: 0, zeroReason: 'no-request' })
     assert.equal(document.querySelector('.cmi-usage-total strong').textContent, '¥0.00')
     assert.match(document.querySelector('[role="dialog"]').textContent, /未发起请求/)
-    await refreshCost({ ...empty, hasRecords:true, total:0, settledAttempts:1, zeroReason:'invalid-tools',
-      requestTokensPartial:true, partial:true, issues:['missing-usage'] })
-    assert.equal(document.querySelector('.cmi-usage-total strong').textContent, '约 ¥0.00')
-    assert.match(document.querySelector('[role="dialog"]').textContent, /工具参数被拒，未返回用量/)
-    assert.equal(document.querySelector('.cmi-price-totals'), null, 'never imply a zero provider receipt')
+    await refreshCost({ ...empty, hasRecords:true, total:null, settledAttempts:1,
+      requestTokensPartial:true, partial:true, issues:['missing-usage','unknown-route'] })
+    assert.equal(document.querySelector('.cmi-usage-total strong'),null)
+    assert.doesNotMatch(document.querySelector('[role="dialog"]').textContent,/腾讯云|¥0\.00/)
     await act(async () => document.getElementById('outside').dispatchEvent(new window.Event('pointerdown', { bubbles: true })))
     assert.equal(document.querySelector('[role="dialog"]'), null)
     await act(async () => { snapshot = { current: { provider: 'deepseek-account', model: 'future-model' } }; listeners.forEach(cb => cb()) })

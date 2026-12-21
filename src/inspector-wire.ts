@@ -87,9 +87,8 @@ export function sessionUsageReadoutSchema() { return z.object({
   sessionId, sampledAt: count, status: z.enum(['ready', 'analysis-limit']), hasRecords: z.boolean(), settledAttempts: count, retries: count,
   requestTokens: count, requestTokensPartial: z.boolean(),
   summary: z.object({ tokens: count, attempts: count, unknownAttempts: count, recovered: count.optional(), cost: z.number().finite().nonnegative().nullable().optional() }).strict().nullable(),
-  zeroReason: z.enum(['no-request', 'invalid-tools']).optional(),
+  zeroReason: z.literal('no-request').optional(),
   branchOnly: z.literal(true).optional(), crossedPeriod: z.boolean().optional(),
-  fixed: z.number().finite().nonnegative().optional(), tokenHub: z.number().finite().nonnegative().optional(),
   peak: z.number().finite().nonnegative().nullable(), offpeak: z.number().finite().nonnegative().nullable(), total: z.number().finite().nonnegative().nullable(),
   partial: z.boolean(), issues: z.array(z.enum(['missing-usage', 'unknown-route', 'unknown-period', 'cache-write', 'maintenance-overlap', 'summary-unpriced', 'host-difference', 'unknown-price'])).max(8),
 }).strict() }

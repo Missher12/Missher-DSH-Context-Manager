@@ -41,6 +41,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm/assistant-stream'
 import type {} from '@deepseek-ai/dsh-llm-retry'
 import type {} from '@deepseek-ai/dsh-compaction/types'
+import { isOfficialDeepSeek } from './deepseek-period.ts'
 import { referencePrice, type BillingPeriod } from './reference-price.ts'
 import { tariffAt, type ModelPrice, type HolidayYear, type Tariff } from './deepseek-period.ts'
 
@@ -323,7 +324,7 @@ function costUsageOf(slots: Iterable<PricedSample>, changes?: readonly Tariff[],
     let group = previous
     if (!group || minute !== nextMinute || slot.provider !== group.provider || slot.model !== group.model
       || slot.routeKnown !== group.routeKnown || slot.suspect !== group.maintenanceSuspect
-      || (changes?.length && slot.provider !== 'tencent-tokenhub' && (tariffAt(slot.priceTime, changes)?.since ?? null) !== group.tariffSince)) {
+      || (changes?.length && slot.routeKnown && isOfficialDeepSeek(slot) && (tariffAt(slot.priceTime, changes)?.since ?? null) !== group.tariffSince)) {
       const quote = referencePrice(slot, slot.priceTime, changes, calendars)
       const key = JSON.stringify([quote.period, quote.tariffSince, slot.provider, slot.model, slot.routeKnown, slot.suspect])
       group = groups.get(key)
@@ -466,10 +467,11 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     const priceTime = observedTime(first?.type === 'chunk' ? first.time : first?.time0, event.time)
     const settledBy = event.type === 'assistant/message' ? 'message' : 'attempt'
     const source = event.type === 'assistant/message' ? event.data.message.source : undefined
-    const named = source?.provider !== undefined && source.model !== undefined
-    const provider = named ? source.provider : route?.provider ?? 'unknown'
-    const model = named ? source.model : route?.model ?? 'unknown'
-    const routeKnown = named || route !== undefined
+    // A partial source is not permission to borrow a different provider's header.
+    const named = source?.provider !== undefined || source?.model !== undefined
+    const provider = (named ? source?.provider : route?.provider) ?? 'unknown'
+    const model = (named ? source?.model : route?.model) ?? 'unknown'
+    const routeKnown = provider !== 'unknown' && model !== 'unknown'
     const suspect = openTurns.has(turn)
     const held = open.get(key)
     if (held === undefined) {
@@ -481,8 +483,12 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     }
     // Same turn/step replaces its predecessor unless the buckets are identical.
     held.settledBy = settledBy
-    if (named) { held.provider = provider; held.model = model }
-    held.routeKnown = held.routeKnown || routeKnown
+    // Keep the route of the settlement that supplied the retained token buckets.
+    if (sample !== undefined || !held.routeKnown && named) {
+      held.provider = provider
+      held.model = model
+      held.routeKnown = routeKnown
+    }
     held.suspect = held.suspect || suspect
     held.seq = event.seq
     held.time = event.time

@@ -2,7 +2,7 @@
 
 **已支持 DSH [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)（预发布版），同时保留 0.3.0-rc.3 和 rc.2 兼容性。**
 
-1.0.19 改进了历史会话费用估算。空会话显示 ¥0.00，分支只统计创建后的请求。打开上下文时会复用已解析的记录，减少长会话的重复计算。
+1.1.0 仅为 DeepSeek 官方渠道显示高峰期、低谷期和费用估算。混合会话只累计官方部分，所有渠道的 Token 用量和上下文统计均保留。
 
 如果最新任务、系统指令或附件太长，且没有可安全压缩的历史，插件会保留任务原文并停止本次请求。可缩短输入、减少附件，或换用上下文窗口更大的模型。
 
@@ -10,7 +10,7 @@
 
 **高质量压缩，让长会话继续任务。**
 
-中文 · [English](./README.en.md) · [下载 / Release](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.0.19) · [反馈](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
+中文 · [English](./README.en.md) · [下载 / Release](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v1.1.0) · [反馈](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
 
 ![上下文总览：容量、变化趋势、压缩结果与摘要](./docs/images/context-compaction-overview.png)
 
@@ -20,19 +20,15 @@
 | :---: | :---: | :---: |
 | 默认 **80%** | 默认 **15 分钟** | **摘要 + 来源原文** |
 
-任务正常完成后开始计时。空闲检查与请求前检查共用当前会话、当前模型的额度。自动模式会考虑近期增长、预计腾出的空间和可核对的缓存费用。空间足够时可跳过，或等到已确认更便宜的低谷期再检查。新消息会取消等待。
+任务正常完成后开始计时。空闲检查与请求前检查共用当前会话、当前模型的额度。自动模式会考虑近期增长、预计腾出的空间和可核对的缓存费用。空间足够时可跳过检查。仅官方渠道可以等到已确认更便宜的低谷期再检查。新消息会取消等待。
 
 生成摘要时可以合并重复日志，或引用同一段里完全相同的工具输出。会话原文和报错保留。手动压缩和请求前的容量保护无需等待低谷。
 
 ## 会话费用
 
-官方 DeepSeek 线路在输入框旁显示当前时段和会话估价。星号表示只有部分用量能计价。点金额可查看明细和单价。
+只有 `deepseek-official` 和 `deepseek-account` 使用官方时段和费率。TokenHub、TokenPlan 等第三方渠道即便使用同名模型也不显示时段角标，不估价，也不会按零元计入。
 
-分支只算创建后的请求。旧记录按当时的模型与渠道补算，压缩账本与同次回执只计一次。无法核实的用量保留星号。
-
-仅有初始化设置的会话显示 ¥0.00。若腾讯云明确拒绝唯一一次请求的工具参数，且没有输出或用量回执，费用显示约 ¥0.00 并保留星号。超时、断网等情况仍按未知用量处理。实际扣费以服务商账单为准。
-
-`tencent-tokenhub` 的 Flash 1214、Flash 1017、MiniMax M4、GLM-5.4 和 Kimi K3.1 Pro 从北京时间 2026 年 12 月 17 日起按[腾讯云广州在线推理刊例价](https://cloud.tencent.com/document/product/1823/130055)估算。该参考表于 12 月 18 日核对，独立于 DeepSeek 每日同步。请确认渠道对应广州按量付费，套餐、优惠和无法确认时长的缓存写入未计。
+请求和压缩摘要按记录中的渠道、模型与历史费率估算。分支只统计创建后的请求，摘要回执与同一次账本记录只计一次。星号表示有部分用量未计入。实际扣费以服务商账单为准。
 
 插件按北京时间每天从 [DeepSeek 官网](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 一起核对高峰时段和 Flash、Pro 单价。DSH 关闭时不联网，打开后补查。核对失败沿用上次规则，一小时后重试。新规则从核对成功时开始用于估算，历史费用保留原来的时段和单价。实际费用以官方账单为准。
 
@@ -66,7 +62,7 @@ flowchart LR
 
 ## 三步开始
 
-1. 下载 [1.0.19 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.0.19/missher-dsh-context-manager-1.0.19.tgz)。
+1. 下载 [1.1.0 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v1.1.0/missher-dsh-context-manager-1.1.0.tgz)。
 2. 等任务结束后，在 **DSH 插件管理** 中安装并启用。正常退出并重新打开 DSH，让压缩模块加载新版本。
 3. 在 **设置 → 上下文管理** 调整策略，在会话的 **上下文** 页查看结果。
 

@@ -8,6 +8,7 @@ import { contextWindow, composition, usageSlices, usageCompleteness, type Contex
 import type { InspectorLocaleKey, InspectorText } from './inspector-locales.ts'
 import { capacityPercent, formatPercent, type Policy } from './policy.ts'
 import { compactionRequestRange, postCheckpointRequestRange } from './compaction-usage.ts'
+import { isOfficialDeepSeek } from './deepseek-period.ts'
 import { estimateRequestReferenceCost } from './session-cost.ts'
 
 export { contextWindow } from './chart-data.ts'
@@ -634,8 +635,7 @@ export function UsageComposition({ data, t, api, target, renderMemberContent }: 
     return () => controller.abort()
   }, [api, data.historical, data.cutSeq, data.requestCount, mode, target])
   const cost = mode === 'session' && usage !== null && usage.target === target && !data.historical ? usage.value : null
-  const zeroFee = cost?.zeroReason === 'no-request' ? '¥0.00 · ' + t('noFeeRequest')
-    : cost?.zeroReason === 'invalid-tools' ? '≈ ¥0.00 · ' + t('toolsRefused') : null
+  const showCost = cost?.total != null && (cost.zeroReason !== 'no-request' || isOfficialDeepSeek(data.model))
   const summary = data.historical ? undefined : data.summaryUsage
   const summaryUnknown = summary !== undefined && summary.unknownAttempts > 0
   const summaryTotal = summary ? summary.input + summary.output : null
@@ -704,7 +704,8 @@ export function UsageComposition({ data, t, api, target, renderMemberContent }: 
       : t('noSummaryUsage')}</p>}
     <div className="cmv-usage-footer">
       <span><Tooltip label={t('maintenanceHint')}><span tabIndex={0}>{t('maintenanceUsage')} {maintenanceValue === null ? '—' : `${maintenanceUnknown ? '≥ ' : '≈ '}${formatTokens(maintenanceValue)} Token`}</span></Tooltip></span>
-      <span>{t('cost')} {zeroFee ?? (cost && cost.total !== null ? `${cost.tokenHub != null ? '≈ ' : cost.partial ? '≥ ' : ''}${money(cost.total)}` : `— · ${t('costUnknown')}`)}{!zeroFee && cost && cost.total !== null && cost.partial ? ` · ${t('costPartial')}` : ''}{cost?.branchOnly && ` · ${t('branchFee')}`}{cost?.tokenHub != null && ` · ${t('hubReference')}`}</span>
+      {showCost && <span>{t('cost')} {cost.zeroReason === 'no-request' ? '¥0.00 · ' + t('noFeeRequest')
+        : (cost.partial ? '≥ ' : '') + money(cost.total!)}{cost.partial && ` · ${t('costPartial')}`}{cost.branchOnly && ` · ${t('branchFee')}`}</span>}
     </div>
     </>}
   </article>
