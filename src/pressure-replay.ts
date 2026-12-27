@@ -12,7 +12,7 @@ interface LegacyRegistry {
   restore(checkpoint: unknown, events: readonly SessionEvent[], offset: SessionLogOffset,
     header: Observation['header'], inherited: SessionLogOffset): { checkpoint: unknown; snapshot: PressureSnapshot }
 }
-interface MemoryLog { append(events: readonly SessionEvent[]): void }
+export interface MemoryLog { append(events: readonly SessionEvent[]): void }
 interface StateRegistry {
   ctx: { get(key: 'sessionData'): object | undefined }
   getProjections(data: MemoryLog, keys: readonly ['contextPressure']): PressureSnapshot
@@ -20,11 +20,12 @@ interface StateRegistry {
 
 /** A private in-memory log per ascending replay. Nothing is attached to the
  * agent or flushed to storage. The state service folds only the new suffix. */
-export function pressureReplay(registry: SessionProjectionRegistry, observation: Observation) {
+export type ReplayCursor = { start: number; log?: MemoryLog }
+export function pressureReplay(registry: SessionProjectionRegistry, observation: Observation, cursor?: ReplayCursor) {
   const host = registry as unknown as LegacyRegistry | StateRegistry
-  let log: MemoryLog | undefined
+  let log: MemoryLog | undefined = cursor?.log
   let checkpoint: unknown = {}
-  let start = 0
+  let start = cursor?.start ?? 0
   return (seq: number) => {
     if (seq < start || seq >= observation.events.length) throw new RangeError('Invalid pressure replay cut')
     const events = observation.events.slice(start, seq + 1)
@@ -47,6 +48,7 @@ export function pressureReplay(registry: SessionProjectionRegistry, observation:
       snapshot = host.getProjections(log, ['contextPressure'])
     }
     start = seq + 1
+    if (cursor && log) {cursor.log=log;cursor.start=start}
     return snapshot.meta?.contextPressure?.error ? undefined : snapshot.values.contextPressure
   }
 }

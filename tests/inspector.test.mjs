@@ -320,7 +320,7 @@ function fixedLog(events) {
   return freeze(events)
 }
 
-async function immutableService(t, readLog) {
+async function immutableService(t, readLog, inheritedEventCount = 0) {
   const ctx = new Context()
   const projections = []
   const header = Object.freeze({ id: 'snapshot' })
@@ -336,7 +336,7 @@ async function immutableService(t, readLog) {
   ctx.provide('sessionQuery', { async observeSession(id) {
     reads++
     const events = readLog(id)
-    return { source: 'live', cursor: events.length - 1, header, inheritedEventCount: 0, events,
+    return { source: 'live', cursor: events.length - 1, header, inheritedEventCount, events,
       projections: { values: { tokenUsage: usage } }, [Symbol.dispose]() { disposals++ } }
   } })
   t.after(async () => { await ctx.fiber.dispose(); assert.equal(reads, disposals) })
@@ -346,7 +346,7 @@ async function immutableService(t, readLog) {
   const inspect = (patch, abort = signal) => api.inspect({ ...query('snapshot'), ...patch }, abort)
   const content = (cutSeq, sessionId = 'snapshot') => api.content({ sessionId, cutSeq, id: 'event:1', offset: 0 }, signal)
   return { inspect, content, projections, settings, usage, prices, version,
-    cost: () => api.sessionUsage({ sessionId: 'snapshot' }, signal), restores: () => restores }
+    cost: (sessionId = 'snapshot') => api.sessionUsage({ sessionId }, signal), restores: () => restores }
 }
 
 test('one frozen cut reuses projections across tabs, but refreshes on a new projection, cut, session or log', async t => {
@@ -621,4 +621,201 @@ test('zero fee never inferred from a generic error, incomplete stream, retry or 
   assert.equal((await zeroFeeRead(x.events)).total,null)
   x.config.provider='deepseek-official';x.config.model='deepseek-flash'
   assert.ok((await zeroFeeRead(x.events)).total>0)
+})
+
+function forkRows(sameStep = false) {
+  const source = { kind:'model', provider:'deepseek-account', model:'deepseek-flash' }
+  return [1000,500].map((inputTokens,seq) => ({type:'assistant/message', surfaceOp:'append', seq,
+    time:Date.parse('2026-12-18T09:30:00+08:00')+seq,
+    data:{turn:sameStep ? 1 : seq+1, step:1, stream:[], message:createMessage({role:'assistant',content:text('ok'),source}),
+      usage:{inputTokens,outputTokens:5,totalTokens:inputTokens+5}}}))
+}
+for (const sameStep of [false,true]) test('fork request details exclude inherited charges even with reused steps: '+sameStep, async () => {
+  const usage = {uncachedInputTokens:1500,outputTokens:10,cacheReadTokens:0,cacheWriteTokens:0}
+  const f = await service(forkRows(sameStep),{values:{tokenUsage:usage}},{inherited:1})
+  const api = f.ctx.contextInspector, signal = new AbortController().signal
+  try {
+    const current = await api.inspect(query('branch'),signal)
+    assert.deepEqual(resultCodec('inspect').parse(current),current)
+    const {requests,host} = current.efficiency
+    assert.deepEqual(host,usage)
+    assert.deepEqual(requests.map(r=>[r.seq,r.uncachedInput,r.inherited]),[[0,1000,true],[1,500,undefined]])
+    assert.equal(requests[0].referenceCost.total,null)
+    const historical = await api.inspect({...query('branch'),atSeq:0},signal)
+    assert.deepEqual(historical.efficiency.requests,[requests[0]])
+    const cost = await api.sessionUsage({sessionId:'branch'},signal)
+    assert.equal(cost.total,0.00104)
+    assert.equal(cost.requestTokens,505)
+  } finally {await ctxDispose(f.ctx)}
+})
+
+test('an unreported fork settlement cannot inherit a parent receipt or route with the same turn and step', async () => {
+  const events = forkRows(true)
+  events[1] = {type:'assistant/attempt',seq:1,time:events[1].time,data:{turn:1,step:1,stream:[]}}
+  const f = await service(events,{values:{}},{inherited:1})
+  const api = f.ctx.contextInspector, signal = new AbortController().signal
+  try {
+    const value = await api.inspect(query('branch'),signal)
+    const last = value.efficiency.requests.at(-1)
+    assert.equal(last.routeKnown,false)
+    assert.equal(last.uncachedInput,null)
+    const cost = await api.sessionUsage({sessionId:'branch'},signal)
+    assert.equal(cost.total,null)
+    assert.equal(cost.partial,true)
+  } finally {await ctxDispose(f.ctx)}
+})
+
+test('invalid inherited boundaries fail closed in both inspection and price reads', async () => {
+  for (const inherited of [-1, 0.5, 3]) {
+    const f = await service(forkRows(),{values:{}},{inherited})
+    const api = f.ctx.contextInspector, signal = new AbortController().signal
+    try {
+      await assert.rejects(api.inspect(query('branch'),signal),/Invalid inherited/)
+      await assert.rejects(api.sessionUsage({sessionId:'branch'},signal),/Invalid inherited/)
+    } finally {await ctxDispose(f.ctx)}
+  }
+})
+
+test('switching immutable sessions reuses private cuts within both the session and event limits', async t => {
+  const sample = label => {
+    const {events,add} = log()
+    add('user/message',user(label),'append')
+    add('fixture/switch',{target:1})
+    events.at(-1).ignorable = true
+    return fixedLog(events)
+  }
+  const logs = new Map(Array.from('abcdefghi',k=>[k,sample(k)]))
+  const f = await immutableService(t,id=>logs.get(id))
+  let calls = 0
+  f.projections.push({type:'fixture/switch',project:()=>{calls++;return new Map()}})
+  const read = async key => assert.equal((await f.content(2,key)).text,key)
+  for (const key of ['a','b','c','a','b']) await read(key)
+  assert.equal(calls,3)
+  for (const key of 'defghab') await read(key)
+  assert.equal(calls,8)
+  await read('i')
+  await read('a')
+  assert.equal(calls,9)
+  await read('c')
+  assert.equal(calls,10)
+  logs.set('a',sample('updated'))
+  assert.equal((await f.content(2,'a')).text,'updated')
+  assert.equal(calls,11)
+  const big = fixedLog(Array.from({length:25000},(_,seq)=>({type:'fixture/extension',seq,time:seq+1,ignorable:true,data:{}})))
+  logs.set('long',big)
+  logs.set('other',Object.freeze(big.slice()))
+  await f.cost('long')
+  await f.cost('other')
+  await read('b')
+  assert.equal(calls,12,'two 25K event logs evict all earlier cuts, even with fewer than eight sessions')
+  f.projections.splice(0,1,{type:'fixture/switch',project:()=>new Map([[1,user('new projection')]])})
+  assert.equal((await f.content(2,'b')).text,'new projection')
+})
+
+test('alternating a branch fee with its full context never refolds either unchanged history', async t => {
+  let reads = 0
+  const events = forkRows()
+  const receipt = events[1].data.usage
+  Object.defineProperty(events[1].data,'usage',{enumerable:true,get(){reads++;return receipt}})
+  const logs = fixedLog(events)
+  const f = await immutableService(t,()=>logs,1)
+
+  const current = await f.inspect()
+  assert.equal(current.efficiency.host.uncachedInputTokens,250)
+  assert.equal(current.efficiency.requests[0].inherited,true)
+  const before = await f.cost()
+  assert.equal(before.requestTokens,505)
+  assert.equal(before.total,0.00104)
+  assert.equal(before.branchOnly,true)
+  const afterWarmup = reads
+  for (let i=0;i<3;i++) {
+    const current = await f.inspect()
+    assert.equal(current.efficiency.requests.length,2)
+    assert.equal((await f.cost()).total,before.total)
+  }
+  assert.equal(reads,afterWarmup)
+})
+
+test('content reads build only 200 recent request details but session fees still cover all receipts', async t => {
+  const {events,add} = log()
+  const route = {provider:'deepseek-official',model:'deepseek-flash'}
+  add('user/message',user('entry'),'append')
+  add('request/header',{header:{config:route,tools:[]}})
+  let reads = 0
+  for(let i=1;i<=612;i++) add('assistant/message',{turn:i,step:1,stream:[],
+    message:createMessage({role:'assistant',content:text('response'),source:{kind:'model',...route}}),
+    get usage(){reads++;return {inputTokens:i,outputTokens:1,totalTokens:i+1}}},'append')
+  for(const event of events) event.time += Date.parse('2026-12-18T09:30:00+08:00')
+  const frozen = fixedLog(events)
+  const f = await immutableService(t,()=>frozen)
+  f.usage.uncachedInputTokens = 612*613/2
+  f.usage.cacheReadTokens = 0
+  f.usage.outputTokens = 612
+  reads=0
+  assert.equal((await f.content(frozen.length-1)).text,'entry')
+  assert.equal(reads,200)
+  const snapshot = await f.inspect()
+  assert.equal(snapshot.requestCount,612)
+  assert.deepEqual(snapshot.requests.map(r=>r.input),Array.from({length:200},(_,i)=>i+413))
+  const cost = await f.cost()
+  assert.equal(cost.settledAttempts,612)
+  assert.equal(cost.total,(612*613+612*8)/1e6)
+})
+
+test('lifecycle appends reuse receipts and index, never a stale projection, prefix, tariff or current cut', async t => {
+  const { events, add } = log()
+  let reads = 0
+  const route = {provider:'deepseek-official', model:'deepseek-flash'}
+  const response = { turn:1, step:1, stream:[], message:createMessage({role:'assistant',content:text('stored'),source:{kind:'model',...route}}),
+    get usage(){reads++;return {inputTokens:250,outputTokens:4,cacheReadTokens:10,cacheWriteTokens:0}} }
+  add('assistant/message', response, 'append')
+  let current = fixedLog([...events])
+  const f = await immutableService(t, () => current)
+  const first = await f.inspect()
+  const bill = await f.cost()
+  const costReads = reads
+  add('turn/end',{turn:1,reason:{kind:'completed'}})
+  add('turn/start',{turn:2})
+  add('step/start',{turn:2,step:1})
+  current = fixedLog([...events])
+  assert.equal((await f.cost()).total, bill.total)
+  const next = await f.inspect()
+  assert.equal(reads, costReads, 'a lifecycle event must not reparse receipts')
+  assert.deepEqual(next.rows, first.rows)
+  assert.equal(next.pressureHistory.at(-1).seq, current.length-1)
+  assert.equal(next.cutSeq, first.cutSeq+3)
+  f.usage.outputTokens++
+  assert.ok((await f.inspect()).efficiency.differences.some(x => x.field === 'outputTokens'))
+  const changed = reads
+  f.prices.calendars.push({year:2025, holidays:[], workdays:[]})
+  await f.cost()
+  assert.ok(reads>changed)
+  add('step/end',{turn:2,step:1})
+  current = fixedLog([{...events[0], data:{...events[0].data,message:createMessage({role:'system',content:text('different'),source:{kind:'system-prompt'}})}},...events.slice(1)])
+  const replaced = await f.inspect()
+  assert.notDeepEqual(replaced.parts, first.parts)
+  add('turn/end',{turn:2,reason:{kind:'completed'}})
+  current = fixedLog([...current, {...events.at(-1),seq:20}])
+  await assert.rejects(f.inspect(), /seq|contiguous|sequence/i)
+})
+
+test('pressure window preserves endpoint type, cursor and order across the 40 point boundary', async t => {
+  const { events, add } = log()
+  const endpoints = []
+  for(let i=1;i<=122;i++){
+    const seq=add('assistant/message',{turn:i,step:1,stream:[],message:assistant('a'+i)},'append')
+    endpoints.push([seq,'reply'])
+    if(i%10===0)endpoints.push([add('user/message',user('rewrite'),{op:'replace',startSeq:seq,endSeq:seq},[seq]),'replace'])
+    add('step/end',{turn:i,step:1})
+  }
+  const frozen=fixedLog(events)
+  const f=await immutableService(t,()=>frozen)
+  for(const i of [0,1,37,38,39,40,41,79,80,119,120,121,endpoints.length-1]){
+    for(const atSeq of [endpoints[i][0],endpoints[i][0]+1]){
+      const expected=endpoints.filter(([seq])=>seq<=atSeq)
+      if(expected.at(-1)?.[0]!==atSeq)expected.push([atSeq,'current'])
+      const got=await f.inspect({atSeq})
+      assert.deepEqual(got.pressureHistory.map(p=>[p.seq,p.kind]),expected.slice(-40))
+    }
+  }
 })

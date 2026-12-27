@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
-  "candidatePackageVersion": "1.1.0",
-  "runtimeDiagnosticVersion": "1.1.0",
+  "candidatePackageVersion": "3.0.0",
+  "runtimeDiagnosticVersion": "3.0.0",
   "bundleMode": "neutral-runtime-capability",
   "presetMode": "host-declared-provider-with-read-only-fallback",
   "workingSetWasmAbi": 1,

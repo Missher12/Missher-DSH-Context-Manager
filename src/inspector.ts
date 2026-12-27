@@ -15,7 +15,7 @@ import { inspectQuerySchema, contentQuerySchema, sessionUsageQuerySchema, teamUs
 import { TEAM_REQUEST_LIMIT } from './inspector-types.ts'
 import type { InspectQuery, Inspection, ContentQuery, ContentPage, AdmissionReadout, EfficiencyReadout, SessionUsageQuery, SessionUsageReadout, TeamUsageQuery, TeamUsageReadout, TeamUsageMemberReadout } from './inspector-types.ts'
 import { estimateObservedCost, estimateRequestReferenceCost } from './session-cost.ts'
-import { aggregateTeamUsage, attributeOwnedSession, readTeamRoster, resolveSummaryCoverage, resolveVerifiedTeam, type TeamRoster } from './team-usage.ts'
+import { aggregateTeamUsage, attributeOwnedSession, inheritedBoundary, readTeamRoster, resolveSummaryCoverage, resolveVerifiedTeam, type TeamRoster } from './team-usage.ts'
 import type { IdleStatus } from './idle-types.ts'
 import type ContextManager from './index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -154,6 +154,7 @@ export class ContextInspector extends TypertRemoteService {
   async inspect(input: InspectQuery, signal: AbortSignal): Promise<Inspection> {
     const query = inspectQuery.parse(input)
     return this.read(query.sessionId, query.atSeq, signal, query.atSeq === null ? 'all' : 'none', async (observation, cut, view, cancel) => {
+      const inherited = inheritedBoundary(observation.events, observation.inheritedEventCount ?? 0)
       const index = view.index
       cancel.throwIfAborted()
       const manager = this.getManager()
@@ -170,8 +171,11 @@ export class ContextInspector extends TypertRemoteService {
       const tariffs = manager?.prices?.changes
       const calendars = manager?.prices?.calendars
       const attribution = view.accounting(manager, query.atSeq === null ? usage : undefined, summary,
-        manager?.snapshot?.().prefixDiagnosticsEnabled ?? true, query.sessionId)
+        manager?.snapshot?.().prefixDiagnosticsEnabled ?? true, query.sessionId, { inherited })
       const reductions = query.atSeq === null ? manager?.reductionReadout?.(query.sessionId) : undefined
+      // Range subtotals for compaction history need the complete set of
+      // settlements. Only shorten the recent list for sessions without them.
+      const recentOnly = query.preview && !view.index.diagnostics.compactions.length
       const efficiency: EfficiencyReadout = {
         accounting: attribution.accounting,
         host: attribution.host === undefined ? null : { uncachedInputTokens: attribution.host.uncachedInputTokens,
@@ -190,12 +194,11 @@ export class ContextInspector extends TypertRemoteService {
           purposeSplit: attribution.summaryAndRepair.purposeSplit, note: attribution.summaryAndRepair.note },
         maintenanceSuspects: attribution.maintenanceSuspects,
         cacheHitRatio: attribution.cacheHitRatio,
-        requests: attribution.requests.map(item => ({ seq: item.seq, time: item.time, turn: item.turn, step: item.step,
-          ...(item.priceTime === undefined ? {} : { priceTime: item.priceTime }),
-          ...(tariffs?.length || calendars?.length ? { referenceCost: estimateRequestReferenceCost(item, true, tariffs, calendars) } : {}),
-          settledBy: item.settledBy, routeKnown: item.routeKnown, retry: item.retry, provider: item.provider, model: item.model,
-          uncachedInput: item.uncachedInput, cacheRead: item.cacheRead, cacheWrite: item.cacheWrite, output: item.output,
-          maintenanceSuspect: item.maintenanceSuspect })),
+        requests: (recentOnly ? attribution.requests.slice(-8) : attribution.requests).map(item => item.seq < inherited
+          ? { ...item, inherited: true as const, referenceCost: { total: null, partial: false } }
+          : tariffs?.length || calendars?.length
+            ? { ...item, referenceCost: estimateRequestReferenceCost(item, true, tariffs, calendars) }
+            : { ...item }),
         fingerprint: attribution.fingerprint === null ? null : { ...attribution.fingerprint },
         changes: attribution.changes.map(item => ({ seq: item.seq, time: item.time, changed: [...item.changed], note: item.note })),
       }
@@ -228,7 +231,7 @@ export class ContextInspector extends TypertRemoteService {
       const agent = query.atSeq === null ? this.ctx.get('agents')?.get(SessionId(query.sessionId)) : undefined
       const compression = query.atSeq === null ? readAgentCompaction(this.ctx, agent?.ctx, agent) : undefined
       const cooperation = query.atSeq === null ? manager?.cooperationReadout?.(agent) : undefined
-      return { sessionId: query.sessionId, cursor: observation.cursor, cutSeq: cut, sampledAt: Date.now(), historical: query.atSeq !== null,
+      return { ...(query.preview ? { isPreview: true as const } : {}), sessionId: query.sessionId, cursor: observation.cursor, cutSeq: cut, sampledAt: Date.now(), historical: query.atSeq !== null,
         pressure: query.atSeq === null && typeof pressure?.projectedTokens === 'number' && typeof pressure.pressureTokens === 'number' ? { projected: pressure.projectedTokens, input: pressure.pressureTokens, window: pressure.contextWindow ?? null } : null,
         ...(admission ? { admission } : {}),
         official: query.atSeq === null && official ? { system: official.systemTokens, tools: official.toolsTokens, messages: official.messageTokens } : null,
@@ -244,9 +247,9 @@ export class ContextInspector extends TypertRemoteService {
           roundsStarted: goalState.roundsStarted, maxGoalRounds: goalState.goal.maxGoalRounds } } : {}),
         ...(compression === undefined ? {} : { compression }),
         pressureHistory: series.pressureHistory,
-        parts: index.parts.map(row => ({ ...row })), rows: matched.slice(query.offset, query.offset + 50).map(row => ({ ...row })), total: matched.length, offset: query.offset, pageSize: 50,
+        parts: index.parts.map(row => ({ ...row })), rows: matched.slice(query.offset, query.offset + (query.preview ? 3 : 50)).map(row => ({ ...row })), total: matched.length, offset: query.offset, pageSize: 50,
         activeCount: index.activeCount, archivedCount: index.indexed.length - index.activeCount,
-        requests: index.requests.map(row => ({ ...row })), requestCount: index.requestCount, compactions }
+        requests: (query.preview ? index.requests.slice(-1) : index.requests).map(row => ({ ...row })), requestCount: index.requestCount, compactions }
     })
   }
   @Remote('sessionUsage')
@@ -264,9 +267,8 @@ export class ContextInspector extends TypertRemoteService {
       // Never index message bodies or compute a prefix fingerprint on a usage read.
       const view = limited ? this.snapshots.empty() : this.snapshots.get(observation, query.sessionId, observation.cursor)
       // The host projection includes the inherited prefix. Never charge it again on a fork.
-      const inherited = observation.inheritedEventCount ?? 0
-      if (!Number.isSafeInteger(inherited) || inherited < 0 || inherited > observation.events.length) throw new RangeError('Invalid inherited event boundary')
-      const attribution = view.accounting(manager, inherited ? undefined : usage, summary, false, query.sessionId, inherited)
+      const inherited = inheritedBoundary(observation.events, observation.inheritedEventCount ?? 0)
+      const attribution = view.accounting(manager, inherited ? undefined : usage, summary, false, query.sessionId, { inherited, ownedOnly: true })
       cancel.throwIfAborted()
       return { ...estimateObservedCost(attribution, limited || inherited ? undefined : observation.events), ...(inherited ? { branchOnly: true } : {}), ...(pricing && { pricing }), sessionId: query.sessionId, sampledAt: Date.now(), status: limited ? 'analysis-limit' : 'ready' }
     } finally { observation[Symbol.dispose]() }

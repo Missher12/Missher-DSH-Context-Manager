@@ -42,24 +42,7 @@ function append(state: State, entry: CompactionEntry): State {
 
 /** Pure log fold; observing it never invokes a model, opens an Agent or edits history. */
 export function foldDiagnostics(previous: State, event: SessionEvent): State {
-  let state = previous
-  if (state.pending) {
-    const pending = state.pending
-    state = { ...state, pending: null }
-    // Match the contractual adjacent replacement, including reversed seq endpoints.
-    const prune = state.view.compactions.find(entry => entry.id === pending.id)?.kind === 'prune'
-    if (event.seq === pending.seq + 1 && (event.type === 'user/message' || (prune && event.type === 'tool/result'))
-      && typeof event.surfaceOp === 'object'
-      && event.surfaceOp.startSeq === pending.start && event.surfaceOp.endSeq === pending.end) {
-      const message = event.type === 'user/message' ? event.data : event.data.message
-      const source = message.source
-      state = update(state, pending.id, { applied: true, afterTokens: estimateMessage(message),
-        ...(prune ? { status: 'completed', endedAt: event.time, endSeq: event.seq }
-          : isCompactCheckpointSource(source) && source.compactionId === pending.id ? { checkpointSeq: event.seq } : {}) })
-    } else if (prune) {
-      state = update(state, pending.id, { status: 'unapplied', endedAt: event.time, endSeq: event.seq })
-    }
-  }
+  const state = foldCompactions(previous, event)
   switch (event.type) {
     case 'request/header': {
       const header = canonicalHeader(event.data.header)
@@ -83,6 +66,31 @@ export function foldDiagnostics(previous: State, event: SessionEvent): State {
         input: usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0), output: usage.outputTokens,
       }].slice(-HISTORY_LIMIT) } }
     }
+    default: return state
+  }
+}
+
+/** Preserve adjacency checks on every event, including events with no display row. */
+export function foldCompactions(previous: State, event: SessionEvent): State {
+  let state = previous
+  if (state.pending) {
+    const pending = state.pending
+    state = { ...state, pending: null }
+    // Match the contractual adjacent replacement, including reversed seq endpoints.
+    const prune = state.view.compactions.find(entry => entry.id === pending.id)?.kind === 'prune'
+    if (event.seq === pending.seq + 1 && (event.type === 'user/message' || (prune && event.type === 'tool/result'))
+      && typeof event.surfaceOp === 'object'
+      && event.surfaceOp.startSeq === pending.start && event.surfaceOp.endSeq === pending.end) {
+      const message = event.type === 'user/message' ? event.data : event.data.message
+      const source = message.source
+      state = update(state, pending.id, { applied: true, afterTokens: estimateMessage(message),
+        ...(prune ? { status: 'completed', endedAt: event.time, endSeq: event.seq }
+          : isCompactCheckpointSource(source) && source.compactionId === pending.id ? { checkpointSeq: event.seq } : {}) })
+    } else if (prune) {
+      state = update(state, pending.id, { status: 'unapplied', endedAt: event.time, endSeq: event.seq })
+    }
+  }
+  switch (event.type) {
     case 'compaction/start':
       return append(state, { id: event.data.compactionId, kind: 'compact', startSeq: event.seq, startedAt: event.time,
         status: 'running', manual: event.data.turn === null, applied: false })

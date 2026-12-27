@@ -21,7 +21,10 @@ test('startup guard: copy install and symlink hot switch reject until a new proc
   const engine=join(root,'engine.js'),other=join(root,'other.js'),link=join(root,'current.js'),anchor=join(root,'package.json')
   writeFileSync(engine,'new code');writeFileSync(other,'prebuilt');writeFileSync(anchor,'{}');symlinkSync(engine,link)
   const installed=Math.max(statSync(engine).ctimeMs,statSync(anchor).ctimeMs,Date.now())
-  assert.equal(inspectStartupFiles([engine,anchor],installed-1000,installed+1000,2000).ready,false)
+  const late = inspectStartupFiles([engine,anchor],installed-1000,installed+1000,2000)
+  assert.equal(late.ready,false)
+  assert.equal(late.installChanged,true)
+  assert.equal(inspectStartupFiles([engine,anchor],installed,installed+100000,1000).installChanged,undefined)
   assert.equal(inspectStartupFiles([engine,anchor],installed+1000,installed+2000,1000).ready,true)
   // The target was prebuilt, but the pointer switches after the old process began.
   const beforeSwitch=Date.now()+1
@@ -107,6 +110,7 @@ test('startup guard: a metadata-only touch after startup reuses verified bytes, 
     'a replaced install anchor is rechecked even when the module bytes were verified')
   writeFileSync(engine,'generation two')
   const replaced=clock()
+  assert.equal(inspectStartupFiles([engine,anchor],startedAt,replaced.now,replaced.elapsed,evidence).installChanged,true)
   assert.equal(inspectStartupFiles([engine,anchor],startedAt,replaced.now,replaced.elapsed,evidence).ready,false,
     'a real byte change never borrows the earlier evidence')
  }finally{rmSync(root,{recursive:true,force:true})}
@@ -198,4 +202,31 @@ test('an identical rebuild preserves startup evidence while a changed artifact r
   await writeArtifact(file, 'export default 2')
   assert.equal(readFileSync(file, 'utf8'), 'export default 2')
   assert.equal(inspect().ready, false)
+})
+
+test('startup guard: a late replacement of the optional planner prevents a mixed generation on reactivation',async(t)=>{
+ const root=mkdtempSync(join(tmpdir(),'context-startup-planner-'))
+ t.after(()=>rmSync(root,{recursive:true,force:true}))
+ const file=join(root,'guard.mjs'),anchor=join(root,'package.json'),planner=join(root,'working-set.wasm')
+ const compiled=await build({entryPoints:['src/startup-guard.ts'],bundle:true,write:false,platform:'node',format:'esm',
+   define:{__CONTEXT_SERVER_FILES__:JSON.stringify(['./guard.mjs'])}})
+ writeFileSync(file,compiled.outputFiles[0].text)
+ writeFileSync(anchor,'{}')
+ const bytes=readFileSync(new URL('../lib/working-set.wasm',import.meta.url))
+ writeFileSync(planner,bytes)
+ const {startupProof}=await import(pathToFileURL(file).href)
+ const clock=startedAt=>({startedAt,now:startedAt+2000,elapsed:2000})
+ const run=start=>startupProof(pathToFileURL(file).href,{installAnchor:anchor},clock(start))
+ const before=Math.max(...[file,anchor,planner].map(f=>statSync(f).ctimeMs))+1
+ assert.equal(run(before).ready,true)
+ pause(8)
+ writeFileSync(planner,bytes)
+ assert.equal(run(before).ready,true,'identical bytes can be reused')
+ writeFileSync(planner,Buffer.concat([bytes,Buffer.from([0,2,1,97])]))
+ assert.equal(run(before).installChanged,true)
+ assert.equal(run(before).ready,false)
+ writeFileSync(planner,bytes)
+ assert.equal(run(statSync(planner).ctimeMs+1).ready,true)
+ unlinkSync(planner)
+ assert.equal(run(Date.now()+10).ready,true,'an absent optional planner still allows the JS fallback')
 })

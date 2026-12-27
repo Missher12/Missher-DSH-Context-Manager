@@ -274,8 +274,7 @@ export class ContextEngine extends BasicCompactionEngine {
     rootScopes.set(root, this.fallbackTransportScope)
     this.startupReady=startupProof(import.meta.url,ctx.get('profileContext'))
     const engine = this
-    const idle = new IdleCompactor(ctx, agent => engine.owns(agent)
-      || engine.basicIdleSidecar && ctx.contextManager.isNativeBasicAgent(agent), (agent, signal, preflight, pruned, deadline) => {
+    const idle = new IdleCompactor(ctx, agent => engine.startupReady.ready && engine.owns(agent), (agent, signal, preflight, pruned, deadline) => {
       engine.outerDeadlines.set(agent, deadline)
       engine.idlePreflights.set(agent, preflight)
       engine.idlePruned.set(agent, pruned)
@@ -717,6 +716,7 @@ export class ContextEngine extends BasicCompactionEngine {
 
   /** Keep invalidation alive through the plugin's final synchronous commit. */
   private withTransaction<T>(agent: Agent, signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (!this.startupReady.ready) return Promise.reject(signal?.aborted ? signal.reason : new Error(this.startupReady.reason))
     if (!this.ctx.contextManager.supportsSafeShutdown) {
       return Promise.reject(new IdleSkipped('host_capability_missing', '上下文用量恢复日志不可用，压缩未执行；请检查插件数据目录权限，任务原文保留'))
     }

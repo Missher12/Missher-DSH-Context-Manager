@@ -82,5 +82,5 @@ const result = {
   clientProviders: manifest.dsh.client.inject, hostConfigTargets: targetIds, insertedIds,
   verificationFilesBundled: false, note: 'Read-only package audit; does not replace behavior or native UI acceptance.',
 }
-writeFileSync(resolve(root, 'verification/package-boundary.json'), JSON.stringify(result, null, 2) + '\n')
+writeFileSync(process.env.CM_BOUNDARY_REPORT || resolve(root, 'verification/package-boundary.json'), JSON.stringify(result, null, 2) + '\n')
 console.log(JSON.stringify(result, null, 2))

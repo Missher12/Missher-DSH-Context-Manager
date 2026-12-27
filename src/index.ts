@@ -21,7 +21,7 @@ import { TextArchive, type ArchiveSummary } from './archive.ts'
 import type { ReductionReadout } from './inspector-types.ts'
 import { registerToolResultReduction, type ReductionStats } from './tool-results.ts'
 import { CONTEXT_ENGINE_MODULE, CONTEXT_MANAGER_ORIGIN, hostCapabilityReadout, isEnhancedBinding, readAgentCompaction, readHostRuntimeVersion,
-  readContextEngineStartupState, resolveCompactionHost, resolveContextCompactionPath,
+  activeCompactionService, readContextEngineStartupState, resolveCompactionHost, resolveContextCompactionPath,
   CONTEXT_BASIC_IDLE_SIDECAR, isNativeBasicCompaction, type CompactionReadout, type ContextCooperationReadout,
   type ContextProviderRegistrationReadout, type HostCapabilityProbe } from './compatibility.ts'
 import { registerContextCompaction } from './registration.ts'
@@ -93,6 +93,7 @@ export default class ContextManager extends Service {
   private readonly drains = new Set<() => Promise<void>>()
   private basicIdleSidecarState: 'inactive' | 'pending' | 'active' | 'blocked' | 'failed' = 'inactive'
   private basicIdleSidecarReason?: string
+  private basicInstallChanged = false
   static Config = z.object({
     policy: z.object({
       capacityMode: z.union([z.const('legacy'), z.const('percent')]).default('legacy'),
@@ -267,6 +268,7 @@ export default class ContextManager extends Service {
         } else {
           this.basicIdleSidecarState = 'blocked'
           this.basicIdleSidecarReason = startup.reason
+          this.basicInstallChanged = startup.installChanged === true
         }
       }).catch(error => {
         if (!active) return
@@ -292,6 +294,17 @@ export default class ContextManager extends Service {
     return isNativeBasicCompaction(this.ctx, agent?.ctx, agent)
   }
 
+  // Read the proof held by this binding. A read-only panel must neither
+  // activate an Agent nor replace a failed proof with fresh disk evidence.
+  private startupBlock(agent: { ctx?: Context } | undefined, enhanced: boolean, basic: boolean) {
+    if (basic && this.basicIdleSidecarState === 'blocked') return this.basicInstallChanged ? 'startup_install_changed' : 'startup_blocked'
+    if (!enhanced) return
+    const service = activeCompactionService(this.ctx, agent?.ctx, agent)
+    if (!service) return
+    const proof = readContextEngineStartupState(service)
+    if (proof.state === 'blocked') return proof.installChanged ? 'startup_install_changed' : 'startup_blocked'
+  }
+
   /** Capability detail for each plugin-owned child behavior; native Basic stays the provider. */
   cooperationReadout(agent?: { ctx?: Context }): ContextCooperationReadout {
     const policy = this.snapshot()
@@ -308,6 +321,9 @@ export default class ContextManager extends Service {
     const originals: ContextCooperationReadout['originals'] = archive !== undefined
       ? { state: archive.size > 0 ? 'ready' : 'empty', count: archive.size }
       : error?.startsWith('尚未创建原文档案') ? { state: 'empty', count: 0 } : { state: 'unavailable', count: 0 }
+    if (this.startupBlock(agent, enhanced, basic)) return {
+      toolResults, originals, idleMaintenance: 'unsupported', requestPressure: 'unsupported',
+    }
     const idleMaintenance: ContextCooperationReadout['idleMaintenance'] = !policy.enabled || !policy.idleEnabled ? 'off'
       : enhanced || basic && this.basicIdleSidecarState === 'active' ? 'active'
         : this.basicIdleSidecarState === 'pending' ? 'waiting' : 'unsupported'
@@ -557,7 +573,12 @@ export default class ContextManager extends Service {
     const agent = this.ctx.get('agents')?.get(SessionId(sessionId))
     const compression: CompactionReadout = readAgentCompaction(this.ctx, agent?.ctx, agent)
     const enhanced = this.isEnhancedAgent(agent)
-    const nativeSidecar = this.isNativeBasicAgent(agent) && this.basicIdleSidecarState === 'active'
+    const basic = this.isNativeBasicAgent(agent)
+    const blocked = this.startupBlock(agent, enhanced, basic)
+    if (blocked) return { status: 'failed', dueAt: null, owner: enhanced ? 'context-manager' : 'other', compression,
+      reasonCode: blocked, message: blocked === 'startup_install_changed'
+        ? '安装文件有变化，插件压缩已暂停。请在任务结束后重启 DSH。' : '启动核验未通过，插件压缩已暂停。' }
+    const nativeSidecar = basic && this.basicIdleSidecarState === 'active'
     if (!enhanced && !nativeSidecar) {
       const message = compression.mode === 'native' ? '官方 Basic 仍是压缩 provider；Context 侧路能力见插件协作状态'
         : compression.mode === 'unavailable' ? 'Context 增强暂不可用；保留原文和队列，未回退或重绑'

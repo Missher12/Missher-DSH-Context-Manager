@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -106,4 +106,26 @@ test('second-segment scan keeps JS arithmetic and protected tool groups when WAS
       assert.deepEqual(corrupt.selectableWorkingSpans(nodes, recent), expected)
     }
   }
+})
+
+test('a different valid WASM build appearing before first use never executes under the old JS planner',async t=>{
+  const dir = await mkdtemp(join(tmpdir(),'context-lazy-planner-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const file=join(dir,'working-set.mjs')
+  await copyFile(bundle,file)
+  const active=await import(pathToFileURL(file).href)
+  const bytes=await readFile(new URL('../lib/working-set.wasm',import.meta.url))
+  // Append an inert custom section: the file still has the same valid ABI.
+  const changed=Buffer.concat([bytes,Buffer.from([0,2,1,97])])
+  assert.ok(WebAssembly.validate(changed))
+  await writeFile(join(dir,'working-set.wasm'),changed)
+  const fallback=await withFallback(t)
+  const nodes=history(320), limits=budgets(nodes)
+  const expected=fallback.planWorkingSet(nodes,limits)
+  let calls=0
+  const Base=WebAssembly.Instance
+  WebAssembly.Instance=class extends Base { constructor(...args){ super(...args);calls++ } }
+  t.after(()=>{WebAssembly.Instance=Base})
+  assert.deepEqual(active.planWorkingSet(nodes,limits),expected)
+  assert.equal(calls,0)
 })

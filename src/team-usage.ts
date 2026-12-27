@@ -134,12 +134,15 @@ export function resolveVerifiedTeam(targetId: string, ancestorIds: readonly stri
   return null
 }
 
+export function inheritedBoundary(events: readonly SessionEvent[], count: number) {
+  if (!Number.isSafeInteger(count) || count < 0 || count > events.length) throw new RangeError('Invalid inherited event boundary')
+  return count
+}
+
 /** Attribute only events appended by this session. Inherited routes and calls are deliberately omitted. */
 export function attributeOwnedSession(events: readonly SessionEvent[], inheritedEventCount: number, summary?: SummaryReference, tariffs?: readonly Tariff[], calendars?: readonly HolidayYear[], evidence?: readonly SummaryEvidence[]) {
-  if (!Number.isSafeInteger(inheritedEventCount) || inheritedEventCount < 0 || inheritedEventCount > events.length) {
-    throw new RangeError('Invalid inherited event boundary')
-  }
-  const owned = events.slice(inheritedEventCount)
+  const start = inheritedBoundary(events, inheritedEventCount)
+  const owned = start ? events.slice(start) : events
   const attribution = attributeSession(owned, { ...(summary === undefined ? {} : { summary }), fingerprint: false, tariffs, calendars, evidence })
   return { attribution, cost: estimateSessionCost(attribution) }
 }
@@ -159,13 +162,14 @@ export function aggregateTeamUsage(rows: readonly TeamUsageAggregateRow[]) {
   const knownTokens = known.reduce((sum, row) => sum + (row.totalTokens ?? 0), 0)
   const costRows = known.filter(row => row.referenceCost !== null)
   const referenceCost = costRows.length === 0 ? null : costRows.reduce((sum, row) => sum + row.referenceCost!, 0)
+  const costPartial = unknownMembers > 0 || rows.some(row => row.costPartial || row.referenceCost === null)
   const tokensPartial = unknownMembers > 0 || known.some(row => row.tokensPartial)
   return {
     knownTokens,
     unknownMembers,
     tokensPartial,
     shareBasis: tokensPartial ? 'known-subtotal' as const : 'complete' as const,
-    referenceCost,
-    costPartial: unknownMembers > 0 || rows.some(row => row.costPartial || row.referenceCost === null),
+    referenceCost: costPartial && referenceCost === 0 ? null : referenceCost,
+    costPartial,
   }
 }

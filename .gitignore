@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 lib/*
 !lib/working-set.wasm
 *.tgz
@@ -21,3 +21,4 @@ verification/*
 
 harness-sdk
 .working-set-target/
+.context-isolated/

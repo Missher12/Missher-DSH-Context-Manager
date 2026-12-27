@@ -1,7 +1,7 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isOfficialDeepSeek, modelPrice, nextPeriodChange, periodAt, type PricingStatus, type TokenRates } from './deepseek-period.ts'
 import { recentReplay, warmPrefix } from './cache-window.ts'
-import type { WorkingPlan } from './working-set.ts'
+import { contextKernel, type WorkingPlan } from './working-set.ts'
 
 type Route = { provider: string; model: string }
 export type IdleDecision = { action: 'now' } | { action: 'skip'; reason: 'low_gain' | 'cache_cost' | 'warm_prefix' | 'recent_replay' }
@@ -41,6 +41,10 @@ export function idleEconomics(plan: WorkingPlan, route: Route, rates: TokenRates
     if (samples < 2 || provider !== route.provider || model !== route.model || !llmStreamCall
       || !usage || !count(usage.inputTokens) || !count(usage.cacheReadTokens) || usage.cacheWriteTokens !== 0
       || !count(usage.outputTokens) || !usage.outputTokens || usage.inputTokens + usage.cacheReadTokens === 0) return
+    const projection = contextKernel(6,Float64Array.of(cached,uncached,samples,usage.cacheReadTokens,usage.inputTokens,
+      usage.outputTokens,rates.input,rates.cache,rates.output,plan.tokens,plan.retainedTokens,plan.before-plan.estimatedAfter,horizon))
+    if (projection?.length === 8) return {hit:projection[0]!,summaryHit:projection[1]!,summary:projection[2]!,
+      lostHits:projection[3]!,savings:projection[4]!,net:[projection[5]!,projection[6]!,projection[7]!]}
     const hit = cached / (cached + uncached)
     const summaryHit = usage.cacheReadTokens / (usage.cacheReadTokens + usage.inputTokens)
     const blended = (fraction: number) => rates.input * (1 - fraction) + rates.cache * fraction
@@ -49,7 +53,8 @@ export function idleEconomics(plan: WorkingPlan, route: Route, rates: TokenRates
     const summary = plan.tokens * blended(summaryHit) + usage.outputTokens * rates.output
     const lostHits = Math.min(plan.retainedTokens * hit, cached / samples) * Math.max(0, rates.input - rates.cache)
     const savings = (plan.before - plan.estimatedAfter) * blended(hit) * horizon
-    return { hit, summaryHit, summary: summary / 1e6, lostHits: lostHits / 1e6, savings: savings / 1e6 }
+    return { hit, summaryHit, summary: summary / 1e6, lostHits: lostHits / 1e6, savings: savings / 1e6,
+      net: [1,5,20].map(n=>(savings/horizon*n-summary-lostHits)/1e6) }
   }
 }
 

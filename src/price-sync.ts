@@ -6,7 +6,7 @@ import { publicDocument } from './public-document.ts'
 import { readHolidayYear } from './holiday-sync.ts'
 
 type History = { checkedAt: number; changes: Tariff[]; calendars: HolidayYear[] }
-type Prices = Omit<Tariff, 'since'>
+type Prices = Omit<Tariff, 'since'|'observedAfter'>
 type Legacy = { checkedAt: number; changes: Omit<Tariff, 'rule'>[] }
 // An older plugin uses a strict price-only schema. Leave it readable for rollback.
 const legacySpec = defineDomain({
@@ -92,6 +92,7 @@ export async function readOfficialPrices(signal: AbortSignal, request: typeof fe
 export class DailyPrices {
   private history?: History
   private inherited: Tariff[] = []
+  private observed?: Tariff[]
   private readonly lifetime = new AbortController()
   private pending?: Promise<void>
   private retryAt = 0
@@ -101,7 +102,19 @@ export class DailyPrices {
   private constructor(private domain: Domain<typeof spec>, private now: () => number,
     private read: (signal: AbortSignal) => Promise<Prices>, private holiday: typeof readHolidayYear) {
     const cached = domain.table('prices').get('official')
-    if (cached !== undefined) this.history = priceHistorySchema.parse(cached)
+    if (cached !== undefined) {
+      this.history = priceHistorySchema.parse(cached)
+      this.observed = this.withBounds(this.history.changes)
+    }
+  }
+
+  private withBounds(changes: readonly Tariff[]): Tariff[] {
+    const prices=this.domain.table('prices')
+    return changes.map((change,i)=>{
+      const bound=prices.get('observed-'+change.since)?.checkedAt
+      return bound !== undefined && bound >= (changes[i-1]?.since ?? BASE_TARIFF.since) && bound < change.since
+        ? {...change, observedAfter:bound} : change
+    })
   }
 
   static async open(facility: Pick<DomainFacility, 'open'>, now = Date.now, read = readOfficialPrices, holiday = readHolidayYear) {
@@ -123,13 +136,13 @@ export class DailyPrices {
     } catch (error) { await domain.close(); throw error }
   }
 
-  get changes(): readonly Tariff[] { return this.history?.changes ?? this.inherited }
+  get changes(): readonly Tariff[] { return this.observed ?? this.history?.changes ?? this.inherited }
   get calendars(): readonly HolidayYear[] { return this.history?.calendars ?? [] }
   status(): PricingStatus {
     const now = this.now()
     const year = new Date(now + 8 * 3_600_000).getUTCFullYear()
     return { calendars: this.calendars.filter(c => c.year >= year && c.year <= year + 1),
-      checkedAt: this.history?.checkedAt ?? null, tariff: tariffAt(now, this.changes) ?? BASE_TARIFF,
+      checkedAt: this.history?.checkedAt ?? null, tariff: tariffAt(now, this.history?.changes ?? this.inherited) ?? BASE_TARIFF,
       nextCheckAt: Math.max(this.history ? nextBeijingDay(this.history.checkedAt) : now, this.retryAt) }
   }
 
@@ -164,10 +177,18 @@ export class DailyPrices {
     const checkedAt = this.now()
     const current = this.changes.at(-1) ?? BASE_TARIFF
     const changed = JSON.stringify({ flash: current.flash, pro: current.pro, rule: current.rule }) !== JSON.stringify(rates)
+    const saved = this.history?.changes ?? this.inherited
     const next = priceHistorySchema.parse({ checkedAt, calendars, changes: changed
-      ? [...this.changes, { since: checkedAt, ...rates }] : this.changes })
+      ? [...saved, { since: checkedAt, ...rates }] : saved })
+    // Store the last confirmed old rate before publishing a new snapshot.
+    // The legacy table can parse every record and still reads only "official".
+    if (changed && this.history) {
+      await this.domain.table('prices').put('observed-'+checkedAt, {checkedAt:this.history.checkedAt, changes:[], calendars:[]})
+      this.lifetime.signal.throwIfAborted()
+    }
     await this.domain.table('prices').put('official', next)
     this.history = next
+    this.observed = this.withBounds(next.changes)
     this.retryAt = 0
   }
 

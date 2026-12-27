@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url'
 declare const __CONTEXT_SERVER_FILES__: readonly string[] | undefined
 const files = typeof __CONTEXT_SERVER_FILES__ === 'undefined' ? [] : __CONTEXT_SERVER_FILES__
 
-type Proof={ready:boolean;reason:string}
+type Proof={ready:boolean;reason:string;installChanged?:true}
+class InstallationChanged extends Error {}
 type Clock={startedAt:number;now:number;elapsed:number}
 // Process-wide verified bytes, isolated per startup boundary. A new schema key
 // keeps the old v1 Proof cache unreadable here, and a shared Symbol.for map
@@ -53,21 +54,21 @@ export function inspectStartupFiles(files:readonly string[],startedAt:number,now
       // An archive container is different: its member stat is synthetic and one
       // member hash cannot prove the rest of the archive, so a late container
       // always requires a restart regardless of that member's bytes.
-      if(stat.ctimeMs>startedAt&&physical!==file)throw new Error('安装归档晚于本进程启动，无法确认归档内其余可执行内容的代际')
+      if(stat.ctimeMs>startedAt&&physical!==file)throw new InstallationChanged('安装归档晚于本进程启动，无法确认归档内其余可执行内容的代际')
       const path=realpathSync(file),known=verified?.get(path)
-      if(stat.ctimeMs>startedAt&&known===undefined)throw new Error('安装文件晚于本进程启动，且本进程没有它的启动前字节证据，无法识别代码代际')
+      if(stat.ctimeMs>startedAt&&known===undefined)throw new InstallationChanged('安装文件晚于本进程启动，且本进程没有它的启动前字节证据，无法识别代码代际')
       if(verified){
         const current=digestOf(file),after=physicalFs.statSync(actual)
         if(stat.dev!==after.dev||stat.ino!==after.ino||stat.size!==after.size
-          ||stat.ctimeMs!==after.ctimeMs||stat.mtimeMs!==after.mtimeMs)throw new Error('核验期间安装文件发生变化，无法确认代码代际')
-        if(stat.ctimeMs>startedAt&&current!==known)throw new Error('安装文件在本进程内被替换，字节与启动前证据不一致')
+          ||stat.ctimeMs!==after.ctimeMs||stat.mtimeMs!==after.mtimeMs)throw new InstallationChanged('核验期间安装文件发生变化，无法确认代码代际')
+        if(stat.ctimeMs>startedAt&&current!==known)throw new InstallationChanged('安装文件在本进程内被替换，字节与启动前证据不一致')
         observed.set(path,current)
       }
       for(const candidate of [physical,actual]){
         let part=resolve(candidate)
         while(part!==parse(part).root){
           const link=physicalFs.lstatSync(part)
-          if(link.isSymbolicLink()&&link.ctimeMs>startedAt)throw new Error('安装链接在本进程中切换过')
+          if(link.isSymbolicLink()&&link.ctimeMs>startedAt)throw new InstallationChanged('安装链接在本进程中切换过')
           part=dirname(part)
         }
       }
@@ -76,7 +77,7 @@ export function inspectStartupFiles(files:readonly string[],startedAt:number,now
     // the bytes again here could accidentally bless a concurrent replacement.
     for(const [path,digest] of observed)verified!.set(path,digest)
     return {ready:true,reason:''}
-  }catch(error){return {ready:false,reason:`上下文管理尚未就绪：${error instanceof Error?error.message:'安装元数据不可读取'}。请正常退出应用并重新启动后再预检；不会清除未知费用记录。`}}
+  }catch(error){return {ready:false,...(error instanceof InstallationChanged && {installChanged:true}),reason:`上下文管理尚未就绪：${error instanceof Error?error.message:'安装元数据不可读取'}。请正常退出应用并重新启动后再预检；不会清除未知费用记录。`}}
 }
 export function startupProof(moduleUrl:string,profile?:{dir:string;installAnchor:string;patchPath:string},clock?:Clock):Proof {
   try{
@@ -86,6 +87,10 @@ export function startupProof(moduleUrl:string,profile?:{dir:string;installAnchor
     // The profile patch file is configuration, not an executable generation:
     // editing it after startup must never claim a stale local transport.
     const modules = files.map(name => resolve(dirname(file), name))
+    // Absent on JS-only installs. If present it participates in the same
+    // startup boundary as the server modules, including reactivation.
+    const planner = resolve(dirname(file), 'working-set.wasm')
+    if (files.length && fs.existsSync(planner)) modules.push(planner)
     return inspectStartupFiles([...new Set([file, anchor, ...modules])], startedAt, now, elapsed, evidenceFor(startedAt))
   }catch{return {ready:false,reason:'无法核验实际安装字节与进程启动边界，请正常退出并重新启动；元数据仍不可用时禁止人工急救。'}}
 }

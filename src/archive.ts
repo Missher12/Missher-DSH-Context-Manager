@@ -33,6 +33,7 @@
  */
 
 import fs from 'node:fs'
+import { manifestRows } from './working-set.ts'
 import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -204,9 +205,7 @@ function scanManifest(path: string, maxRows: number) {
     if (!isUtf8(raw.subarray(0, raw.lastIndexOf(10) + 1))) fail('manifest is not valid UTF-8')
     const rows: unknown[] = []
     let offset = 0
-    while (offset < raw.length) {
-      const next = raw.indexOf(10, offset)
-      if (next < 0) break
+    for (const next of manifestRows(raw)) {
       if (next - offset > MAX_ROW_BYTES) fail('manifest row exceeds its size limit')
       const line = raw.toString('utf8', offset, next)
       offset = next + 1

@@ -403,3 +403,24 @@ test('an explicitly reported zero attempt is distinct from an error placeholder'
   assert.equal(cost.total,0)
   assert.equal(cost.partial,false)
 })
+
+test('a partial zero is unknown while positive subtotals and explicit complete zero remain distinct', () => {
+  for (const usage of [{cacheReadTokens:0},{outputTokens:0},{inputTokens:0,cacheReadTokens:0,outputTokens:0},{cacheWriteTokens:4,outputTokens:0}]) {
+    const data = bill(usage)
+    const summary = estimateSessionCost(data)
+    assert.equal(summary.total,null,JSON.stringify(usage))
+    assert.equal(summary.partial,true)
+    assert.deepEqual(estimateRequestReferenceCost(data.requests[0]),{total:null,partial:true})
+  }
+  const data = attribution([message(0,thursday,1,1,{inputTokens:0,outputTokens:0,totalTokens:0},flash),
+    message(1,thursday,2,1,{},flash)])
+  assert.equal(estimateSessionCost(data).total,null)
+  assert.deepEqual(estimateRequestReferenceCost(data.requests[0]),{total:0,partial:false})
+})
+
+test('inherited request details cannot apply a client fallback or a saved parent quote', () => {
+  const row = {...bill(pi).requests[0],inherited:true,referenceCost:{total:1,partial:false}}
+  assert.deepEqual(estimateRequestReferenceCost(row,true),{total:null,partial:false})
+  delete row.referenceCost
+  assert.deepEqual(estimateRequestReferenceCost(row),{total:null,partial:false})
+})

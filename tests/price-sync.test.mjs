@@ -285,3 +285,27 @@ test('prefetch only missing years and persist the new year for usage reads acros
   assert.deepEqual(results,[1,2])
   await sync.close()
 })
+
+test('v2: an observed change keeps the blind interval separate, including reopen and same minute',async()=>{
+ const f=fixture()
+ let sync=await f.start()
+ await sync.check()
+ const prior=f.now
+ f.now=next
+ f.html=page('3','7')
+ await sync.check()
+ for(let i=0;i<2;i++){
+   const row={provider:'deepseek-official',model:'deepseek-flash',routeKnown:true,cacheRead:0,cacheWrite:0,output:1000000,uncachedInput:0}
+   const amount=time=>estimateRequestReferenceCost({...row,time},false,sync.changes)
+   assert.equal(amount(prior).total,8)
+   assert.deepEqual(amount(prior+1),{total:null,partial:true})
+   assert.deepEqual(amount(next-1),{total:null,partial:true})
+   assert.equal(amount(next).total,3)
+   const events=[prior,prior+1,next].map((time,seq)=>({seq,time,type:'assistant/message',data:{turn:seq+1,step:1,usage:{inputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:1000000},message:{source:{kind:'model',provider:row.provider,model:row.model},content:[]}}}))
+   const {cost}=attributeOwnedSession(events,0,undefined,sync.changes)
+   assert.equal(cost.total,11);assert.equal(cost.partial,true)
+   assert.ok(!('observedAfter' in sync.status().tariff))
+   await sync.close()
+   if(!i){sync=await f.start();await sync.check()}
+ }
+})

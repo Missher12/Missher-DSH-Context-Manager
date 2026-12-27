@@ -79,6 +79,9 @@ test('0.3 host admits the shipped package and replays each pressure cut without 
     for (const plugin of [SessionDataService, SessionStore, SessionProjectionRegistry, TokenMeter, SessionQueryEngine, Inspector]) {
       await runtime.plugin(plugin)
     }
+    // DSH Base installs this projection even when the session has no images.
+    const { imageOffloadProjection } = await fromHost('@deepseek-ai/dsh-compaction-image-offload/projection')
+    runtime.sessions.registerMessageProjection(imageOffloadProjection)
     const header = { type: 'session', version: 4, id: 'session-8dc18bd0-1140-4df2-a83e-3030bdcb7d2c',
       createdAt: 1, cwd: dir, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' }
     const session = runtime.sessions.prepare(new ArraySessionData({ header, events: [], inheritedEventCount: 0 },
@@ -102,10 +105,40 @@ test('0.3 host admits the shipped package and replays each pressure cut without 
     assert.equal(next.admission.logRevision, first.admission.logRevision + 1)
     assert.ok(next.admission.tokens > first.admission.tokens)
     assert.equal(meter.mock.callCount(), 2)
+    // Compare to the public cold replay. An unchanged lifecycle suffix must
+    // refresh the actual meter and current cursor, without another private log.
+    const calls = t.mock.method(SessionProjectionRegistry.prototype, 'getProjections')
+    const replays = () => calls.mock.calls.filter(c => c.arguments[1]?.[0] === 'contextPressure').length
+    session.append('turn/start',{turn:1})
+    const advanced = await read()
+    assert.equal(replays(), 0)
+    assert.equal(advanced.admission.logRevision, next.admission.logRevision + 1)
+    assert.equal(advanced.admission.tokens, next.admission.tokens)
+    const check = async view => {
+      const frozen = await runtime.sessionQuery.observeSession(session.id,{projectionMode:'none'})
+      try {
+        assert.deepEqual(view.pressureHistory, pressureHistory(runtime.sessionProjections, frozen, frozen.cursor, signal))
+      } finally { frozen[Symbol.dispose]() }
+    }
+    await check(advanced)
+    assert.ok(replays()>0)
+    session.append('step/start',{turn:1,step:1})
+    session.append('assistant/message',{turn:1,step:1,stream:[],usage:{inputTokens:207,outputTokens:13},
+      message:createMessage({role:'assistant',content:[{type:'text',text:'answer'}],source:{kind:'model',...route}})},{surfaceOp:'append'})
+    const reply = await read()
+    assert.equal(reply.pressureHistory.at(-1).kind,'reply')
+    const beforeEnd = replays()
+    session.append('step/end',{turn:1,step:1})
+    session.append('turn/end',{turn:1,reason:{kind:'completed'}})
+    const end = await read()
+    assert.equal(replays(),beforeEnd)
+    assert.deepEqual(end.pressureHistory.map(x=>x.kind),['reply','current'])
+    await check(end)
+    assert.equal(meter.mock.callCount(), 5)
     addUser({ type: 'image', attachment: { attachmentId: 'a'.repeat(64), mediaType: 'image/png', bytes: 200, width: 20, height: 10 } })
     const withImage = await read()
     assert.ok(withImage.rows.some(r => r.images === 1))
     await read()
-    assert.equal(meter.mock.callCount(), 4)
+    assert.equal(meter.mock.callCount(), 7)
   })
 })

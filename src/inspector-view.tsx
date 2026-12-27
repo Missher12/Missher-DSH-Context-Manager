@@ -116,6 +116,8 @@ function requestWindow(data: Inspection, request: RequestRow | undefined): numbe
 }
 
 function idleStatusLabel(value: IdleStatus | IdleDiagnosticValue): InspectorLocaleKey {
+  if (value.status === 'failed' && value.reasonCode === 'startup_install_changed') return 'startupInstallChanged'
+  if (value.status === 'failed' && value.reasonCode === 'startup_blocked') return 'startupBlocked'
   if (value.status === 'off') {
     return value.owner === 'context-manager' && value.compression?.mode === 'enhanced' && value.message === '闲置自动压缩已关闭'
       ? 'idleOff' : 'idleNotEnabled'
@@ -344,7 +346,7 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
   copyTarget.current = target
   useEffect(() => {
     copyGeneration.current++
-    setExpanded(false); setSelectedContent(''); setSelectedCompaction(null); setOpenLatest(0); setIdleCapacity(null); setIdleBinding(null); setIdleDiagnostics(null); setIdleStatus(null); setCopyFeedback(''); setCopyFailed(false)
+    setMoreOpen(false); setExpanded(false); setSelectedContent(''); setSelectedCompaction(null); setOpenLatest(0); setIdleCapacity(null); setIdleBinding(null); setIdleDiagnostics(null); setIdleStatus(null); setCopyFeedback(''); setCopyFailed(false)
     return () => { copyGeneration.current++ }
   }, [target])
   const reportIdleDiagnostics = useCallback((value: Omit<IdleDiagnostic, 'signature'>) => {
@@ -355,7 +357,10 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
     setIdleStatus(current => current?.target === target && current.value === value ? current : { target, value })
   }, [])
   const [query, setQuery] = useState<InspectQuery>({ sessionId: target, ...defaultQuery })
-  const [data, setData] = useState<{ value: Inspection; key: string } | null>(null)
+  const [moreOpen,setMoreOpen] = useState(false)
+  const [data, setData] = useState<{ value: Inspection; key: string; preview:boolean } | null>(null)
+  const legacyApi = useRef<InspectorApi | null>(null)
+  const preview = (!expanded && !moreOpen) || legacyApi.current === api
   const [requestState, setRequestState] = useState<{ key: string; loading: boolean; error: string }>({ key: '', loading: true, error: '' })
   const [retry, setRetry] = useState(0)
   const accepted = useSyncExternalStore(callback => form.subscribe(callback), () => form.getSnapshot())
@@ -376,6 +381,8 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
   const previousCheckpoint = latestCheckpointEntry?.checkpointSeq === undefined || !safeData ? undefined
     : previousAppliedCheckpoint(safeData.compactions, latestCheckpointEntry.checkpointSeq)?.checkpoint
   const idleRun = idleDiagnostics?.target === target ? idleDiagnostics.value : null
+  const startupBlocked = !historical && idleRun?.status === 'failed'
+    && (idleRun.reasonCode === 'startup_install_changed' || idleRun.reasonCode === 'startup_blocked')
   const autoRunLabel = historical ? safeData?.compression ? `${t(compressionLabel(safeData.compression.mode))} · ${t('historical')}` : t('unknown') : binding.text
   const toolRun = safeData?.cooperation?.toolResults.state
   const toolRunLabel = toolRun === 'off' ? t('coopOff') : toolRun === 'observe' ? t('coopObserve') : toolRun === 'active' ? t('coopActive') : toolRun === 'waiting' ? t('coopWaiting') : toolRun === 'unsupported' ? t('coopUnsupported') : t('unknown')
@@ -449,16 +456,27 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
       setCopyFailed(true); setCopyFeedback(t('copyFailed'))
     }
   }
-  useLiveRead([api, effective, retry, target, t], automatic, async signal => {
+  useLiveRead([api, effective, retry, target, t, preview], automatic, async signal => {
     setRequestState(current => current.key === key ? { ...current, loading: true } : { key, loading: true, error: '' })
     try {
-      const value = await api.inspect(effective, signal)
+      let partial = preview && legacyApi.current !== api
+      let value: Inspection
+      try {
+        value = await api.inspect(partial ? {...effective,preview:true} : effective,signal)
+      } catch (e) {
+        if (!partial || signal.aborted || !/preview|unrecognized|unknown key|invalid.*input/i.test(String(e))) throw e
+        value = await api.inspect(effective,signal)
+        legacyApi.current = api
+        partial = false
+      }
       if (signal.aborted) return
       if (value.sessionId !== target) {
         setRequestState({ key, loading: false, error: t('targetMismatch') })
         return
       }
-      setData({ value, key })
+      // An older host may ignore the preview option and send all the details.
+      if (partial && value.isPreview !== true) legacyApi.current = api
+      setData({ value, key, preview: value.isPreview === true })
       setRequestState({ key, loading: false, error: '' })
     } catch (reason) {
       if (!signal.aborted) setRequestState({ key, loading: false, error: errorText(reason, t) })
@@ -520,13 +538,13 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
         {expanded && <div id="cmi-content-panel">
           <ContentTools query={effective} change={change} t={t}/>
           {error && <div className="cmv-notice" role="alert">{error}<Button size="sm" onClick={() => setRetry(value => value + 1)}>{t('retry')}</Button></div>}
-          {safeData ? <ContentBrowser key={key} initialSelected={selectedContent} data={safeData} query={effective} change={change} api={api} target={target} loading={loading} t={t}/>
-            : loading && <p role="status">{t('statusRefreshing')}</p>}
+          {safeData && !data?.preview ? <ContentBrowser key={key} initialSelected={selectedContent} data={safeData} query={effective} change={change} api={api} target={target} loading={loading} t={t}/>
+            : (loading || (data?.preview && !error)) && <p role="status">{t('statusRefreshing')}</p>}
         </div>}
       </Drill>
-      <Drill className="cmv-card cmv-more" title={t('moreDetails')}>
+      <Drill onChange={setMoreOpen} className="cmv-card cmv-more" title={t('moreDetails')}>
         <div className="cmv-more-body">
-            {safeData && <RequestStatus data={safeData} policy={accepted.value?.policy} stale={requestStale} bindingMode={binding.mode} t={t}/>}
+            {safeData && <RequestStatus data={safeData} policy={accepted.value?.policy} stale={requestStale} bindingMode={startupBlocked ? 'unavailable' : binding.mode} t={t}/>}
             <Drill key={target} className="cmv-run-details" title={t('runDetails')}>
               <div className="cmv-run-panel">
                 <div className="cmv-run-head"><span className="cmv-muted">{t('sampledAt')} {safeData ? formatTime(safeData.sampledAt) : '—'}{requestStale ? ` · ${error ? t('lastRead') : t('runRefreshing')}` : ''}</span><Button size="sm" variant="outline" disabled={!safeData} onClick={() => { void copyRunDiagnostics() }}>{t('copyDiagnostics')}</Button></div>
@@ -544,7 +562,7 @@ export function ContextInspectorView({ target, form, api, pulse, locale = 'zh' }
                 </dl>}
               </div>
             </Drill>
-            {safeData && <UsageDetails data={safeData} t={t} onCut={showCut} capacity={safeData.historical ? null : idleCapacity}/>}
+            {safeData && !data?.preview && <UsageDetails data={safeData} t={t} onCut={showCut} capacity={safeData.historical ? null : idleCapacity}/>}
           </div>
         </Drill>
       </Pages>

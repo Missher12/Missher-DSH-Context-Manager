@@ -28,7 +28,8 @@ const fields = [{ key: 'cache', label: '缓存命中输入' }, { key: 'input', l
 const exact = (value: number) => '¥' + value.toLocaleString('zh-CN', { maximumFractionDigits: 8 })
 const amount = (value: number) => value > 0 && value < 0.01 ? '< ¥0.01'
   : '¥' + value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-const tokenNumber = (value: number) => value.toLocaleString('zh-CN')
+const tokenNumber = (value: number, incomplete: boolean) =>
+  incomplete && value === 0 ? '—' : (incomplete ? '≥ ' : '') + value.toLocaleString('zh-CN')
 const issueText = {
   'missing-usage': '部分用量缺失',
   'unknown-route': '未计入无官方单价的请求',
@@ -199,8 +200,8 @@ function PeriodClock({ sessionId, model, usagePulse, summaryPulse, readUsage }: 
         {readout.branchOnly && <p>仅计入分支创建后的请求</p>}
         {!!summary?.recovered && <p>已含 {summary.recovered} 次有用量回执的失败压缩</p>}
         <p>费用仅计 DeepSeek 官方渠道，用量包含全部渠道。</p>
-        <p>请求 {tokenNumber(readout.requestTokens)} Token · {readout.settledAttempts} 次{readout.retries > 0 && `（含 ${readout.retries} 次重试）`}</p>
-        {summary && summary.attempts > 0 && <p>摘要与修复 {tokenNumber(summary.tokens)} Token{summary.unknownAttempts > 0 && ` · ${summary.unknownAttempts} 次未知`}</p>}
+        <p>请求 {tokenNumber(readout.requestTokens, readout.requestTokensPartial)} Token · {readout.settledAttempts} 次{readout.retries > 0 && `（含 ${readout.retries} 次重试）`}</p>
+        {summary && summary.attempts > 0 && <p>摘要与修复 {tokenNumber(summary.tokens, summary.unknownAttempts > 0)} Token{summary.unknownAttempts > 0 && ` · ${summary.unknownAttempts} 次未知`}</p>}
         {readout.crossedPeriod && <p>跨时段按首次响应估算，摘要按压缩开始时间估算。</p>}
         {readout.issues.length > 0 && <p className="cmi-usage-issues">{readout.issues.map(issue => issueText[issue]).join('，')}。</p>}
       </Drill>}

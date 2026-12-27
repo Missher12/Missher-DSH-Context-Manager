@@ -762,7 +762,7 @@ test('compact price indicator reads before opening, refreshes and isolates retri
     assert.equal(dialog.querySelector('.cmi-usage-total strong').textContent, '约 ¥15.06')
     assert.equal(dialog.querySelectorAll('details, .cm-subpage:not([hidden])').length, 0)
     await enterPage('.cmi-price-details:has(.cmi-price-totals)')
-    assert.match(dialog.querySelector('.cmi-price-details:has(.cmi-price-totals)').textContent, /3,000,000 Token/)
+    assert.match(dialog.querySelector('.cmi-price-details:has(.cmi-price-totals)').textContent, /请求 ≥ 3,000,000 Token/)
     assert.match(dialog.querySelector('.cmi-price-totals').textContent, /¥10\.04.*¥5\.02.*¥15\.06/)
     assert.match(dialog.querySelector('.cmi-price-badge')?.textContent ?? '', /部分估算/)
     assert.match(dialog.querySelector('.cmi-price-details:has(.cmi-price-totals)').textContent, /120,000 Token · 1 次未知/)
@@ -847,7 +847,8 @@ test('compact price indicator reads before opening, refreshes and isolates retri
     await refreshCost({ ...empty, hasRecords:true, total:null, settledAttempts:1,
       requestTokensPartial:true, partial:true, issues:['missing-usage','unknown-route'] })
     assert.equal(document.querySelector('.cmi-usage-total strong'),null)
-    assert.doesNotMatch(document.querySelector('[role="dialog"]').textContent,/腾讯云|¥0\.00/)
+    assert.doesNotMatch(document.querySelector('[role="dialog"]').textContent,/腾讯云|¥0\.00|请求 0 Token/)
+    assert.match(document.querySelector('[role="dialog"]').textContent,/请求 — Token/)
     await act(async () => document.getElementById('outside').dispatchEvent(new window.Event('pointerdown', { bubbles: true })))
     assert.equal(document.querySelector('[role="dialog"]'), null)
     await act(async () => { snapshot = { current: { provider: 'deepseek-account', model: 'future-model' } }; listeners.forEach(cb => cb()) })

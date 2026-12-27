@@ -9,7 +9,7 @@ import type { InspectorLocaleKey, InspectorText } from './inspector-locales.ts'
 import { capacityPercent, formatPercent, type Policy } from './policy.ts'
 import { compactionRequestRange, postCheckpointRequestRange } from './compaction-usage.ts'
 import { isOfficialDeepSeek } from './deepseek-period.ts'
-import { estimateRequestReferenceCost } from './session-cost.ts'
+import { estimateRequestReferenceCost } from './request-cost.ts'
 
 export { contextWindow } from './chart-data.ts'
 
@@ -252,13 +252,17 @@ function requestParts(row: NonNullable<Inspection['efficiency']>['requests'][num
   const known = fields.filter((value): value is number => value !== null)
   return { total: known.reduce((sum, value) => sum + value, 0), missing: fields.length - known.length }
 }
+function knownAmount(value: number | null, partial: boolean, format: (n: number) => string, unknown = '—') {
+  if (value === null || (value === 0 && partial)) return unknown
+  return (partial ? '≥ ' : '') + format(value)
+}
 function RecordedRequest({ row, t, includeMaintenance = false }: { row: NonNullable<Inspection['efficiency']>['requests'][number]; t: InspectorText; includeMaintenance?: boolean }) {
   const parts = requestParts(row)
   const price = estimateRequestReferenceCost(row, includeMaintenance)
   return <div className="cmv-compaction-request-row">
     <div><strong>{row.provider} · {row.model}</strong><span>seq {row.seq} · {row.turn}/{row.step}{row.retry > 0 ? ` · ${t('teamRetries')} ${row.retry}` : ''}</span></div>
-    <span>{parts.missing > 0 ? '≥ ' : ''}{formatTokens(parts.total)} Token · {t('uncached')} {formatTokens(row.uncachedInput)} · {t('read')} {formatTokens(row.cacheRead)} · {t('write')} {formatTokens(row.cacheWrite)} · {t('output')} {formatTokens(row.output)}</span>
-    <small>{t('requestRangeReferenceCost')} {price.total === null ? `— · ${t('costUnknown')}` : `${price.partial ? '≥ ' : ''}${money(price.total)}`}</small>
+    <span>{knownAmount(parts.total, parts.missing > 0, formatTokens)} Token · {t('uncached')} {formatTokens(row.uncachedInput)} · {t('read')} {formatTokens(row.cacheRead)} · {t('write')} {formatTokens(row.cacheWrite)} · {t('output')} {formatTokens(row.output)}</span>
+    <small>{row.inherited ? t('inheritedRequest') : <>{t('requestRangeReferenceCost')} {knownAmount(price.total, price.partial, money, `— · ${t('costUnknown')}`)}</>}</small>
   </div>
 }
 
@@ -269,19 +273,20 @@ function CompactionUsageDetails({ entry, data, t }: { entry: CompactionEntry; da
   const callCoverage = 'summaryCallCoverage' in entry ? entry.summaryCallCoverage : undefined
   const compression = compactionRequestRange(data.compactions, entry.id, requests)
   const following = postCheckpointRequestRange(data.compactions, entry.id, data.cutSeq, requests)
-  const summarize = (rows: typeof requests, includeMaintenance = false) => {
+  const subtotal = ({ rows, truncated }: { rows: typeof requests; truncated: boolean }, includeMaintenance = false) => {
     let total = 0, missing = 0, costTotal = 0, priced = 0, costPartial = false
     for (const row of rows) {
       const parts = requestParts(row); total += parts.total; missing += parts.missing
+      if (row.inherited) continue
       const cost = estimateRequestReferenceCost(row, includeMaintenance)
       if (cost.total !== null) { costTotal += cost.total; priced++ }
       if (cost.partial || cost.total === null) costPartial = true
     }
-    return { total, missing, costTotal: priced > 0 ? costTotal : null, costPartial }
+    const inheritedOnly = rows.length > 0 && rows.every(row => row.inherited)
+    const fee = knownAmount(priced ? costTotal : null, costPartial || truncated, money, `— · ${t('costUnknown')}`)
+    return <>{t('requestRangeTotal')} {knownAmount(rows.length ? total : null, missing > 0 || truncated, formatTokens)} Token · {inheritedOnly
+      ? t('inheritedRequest') : <>{t('requestRangeReferenceCost')} {fee}</>}</>
   }
-  const compressionTotal = compression ? summarize(compression.rows, true) : null
-  const followingTotal = following ? summarize(following.rows) : null
-  const compactionSourceRows = compression?.rows ?? []
   return <div className="cmv-compaction-usage-details">
     <Drill className="cmv-request-details" title={t('compactionCalls')}><div>
       {calls?.length ? <>
@@ -292,15 +297,15 @@ function CompactionUsageDetails({ entry, data, t }: { entry: CompactionEntry; da
     </div></Drill>
     <Drill className="cmv-request-details" title={<>{t('compactionRange')}{compression ? ` · ${compression.startSeq}–${compression.endSeq}` : ''}</>}><div>
       {!compression ? <p className="cmv-muted">{t('requestRangeNoCheckpoint')}</p> : <>
-        <p>{t('requestRangeTotal')} {compressionTotal!.missing > 0 || compression.truncated ? '≥ ' : ''}{formatTokens(compressionTotal!.total)} Token · {t('requestRangeReferenceCost')} {compressionTotal!.costTotal === null ? `— · ${t('costUnknown')}` : `${compressionTotal!.costPartial || compression.truncated ? '≥ ' : ''}${money(compressionTotal!.costTotal)}`}</p>
+        <p>{subtotal(compression, true)}</p>
         {compression.truncated && <p className="cmv-muted">{t('requestRangeTruncated')}</p>}
-        {compactionSourceRows.length ? compactionSourceRows.map(row => <RecordedRequest key={row.seq} row={row} t={t} includeMaintenance/>) : <p className="cmv-muted">{t('requestRangeNoRecords')}</p>}
+        {compression.rows.length ? compression.rows.map(row => <RecordedRequest key={row.seq} row={row} t={t} includeMaintenance/>) : <p className="cmv-muted">{t('requestRangeNoRecords')}</p>}
       </>}
     </div></Drill>
     {entry.applied && <Drill className="cmv-request-details" title={t('postCheckpointRequests')}><div>
       {!following ? <p className="cmv-muted">{t('requestRangeNoCheckpoint')}</p> : !following.boundaryKnown
         ? <p className="cmv-muted">{t('requestRangeBoundaryUnknown')}</p> : <>
-        <p>{t('compactionRange')} · {following.startSeq}–{Math.max(following.startSeq, following.endSeq - 1)} · {t('requestRangeTotal')} {followingTotal!.missing > 0 || following.truncated ? '≥ ' : ''}{formatTokens(followingTotal!.total)} Token · {t('requestRangeReferenceCost')} {followingTotal!.costTotal === null ? `— · ${t('costUnknown')}` : `${followingTotal!.costPartial || following.truncated ? '≥ ' : ''}${money(followingTotal!.costTotal)}`}</p>
+        <p>{t('compactionRange')} · {following.startSeq}–{Math.max(following.startSeq, following.endSeq - 1)} · {subtotal(following)}</p>
         {following.truncated && <p className="cmv-muted">{t('requestRangeTruncated')}</p>}
         {following.rows.length ? following.rows.map(row => <RecordedRequest key={row.seq} row={row} t={t}/>) : <p className="cmv-muted">{t('requestRangeNoRecords')}</p>}
       </>}
@@ -607,7 +612,7 @@ function TeamUsagePanel({ enabled, target, historical, api, t, renderMemberConte
                 <div className="cmv-team-member-heading"><strong>{member.name}</strong><span>{role} · {phase}</span><b>{member.totalTokens === null ? '—' : `${member.tokensPartial ? '≥ ' : ''}${formatTokens(member.totalTokens)} Token · ${share}`}</b></div>
                 {shareWidth !== null && <div className="cmv-team-member-sharebar" role="img" aria-label={`${member.name} · ${share}`} title={`${member.name} · ${share}`}><span style={{ width: `${shareWidth}%` }}/></div>}
                 {member.status !== 'ready' ? <p className="cmv-muted">{member.status === 'analysis-limit' ? t('teamAnalysisLimit') : t('teamUnavailableMember')}</p> : <>
-                  <div className="cmv-team-member-meta"><span>{member.provider && member.model ? `${t('teamModel')} · ${member.provider} / ${member.model}` : t('teamNoModel')}</span><span>{t('teamRequestTokens')} {member.requestTokens === null ? '—' : `${member.requestTokensPartial ? '≥ ' : ''}${formatTokens(member.requestTokens)}`} · {t('teamCacheReadWrite')} {teamField(member.cacheRead, t)} / {teamField(member.cacheWrite, t)} · {t('teamSummary')} {teamSummaryAmount(member, t)}</span><span>{t('teamSettled')} {member.settledAttempts ?? '—'} · {t('teamRetries')} {member.retries ?? '—'}</span><span>{t('cost')} {member.referenceCost === null ? `— · ${t('costUnknown')}` : `${member.costPartial ? '≥ ' : ''}${money(member.referenceCost)}`}</span></div>
+                  <div className="cmv-team-member-meta"><span>{member.provider && member.model ? `${t('teamModel')} · ${member.provider} / ${member.model}` : t('teamNoModel')}</span><span>{t('teamRequestTokens')} {knownAmount(member.requestTokens, member.requestTokensPartial, formatTokens)} · {t('teamCacheReadWrite')} {teamField(member.cacheRead, t)} / {teamField(member.cacheWrite, t)} · {t('teamSummary')} {teamSummaryAmount(member, t)}</span><span>{t('teamSettled')} {member.settledAttempts ?? '—'} · {t('teamRetries')} {member.retries ?? '—'}</span><span>{t('cost')} {member.referenceCost === null ? `— · ${t('costUnknown')}` : `${member.costPartial ? '≥ ' : ''}${money(member.referenceCost)}`}</span></div>
                   <TeamMemberDetails member={member} api={api!} t={t} renderContent={renderMemberContent}/>
                 </>}
                 <TeamRequestDetails member={member} t={t}/>

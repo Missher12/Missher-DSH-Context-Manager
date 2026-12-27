@@ -1,6 +1,7 @@
 import { build, transform } from 'esbuild'
 import { mkdir, readFile } from 'node:fs/promises'
 import { writeArtifact } from './write-artifact.mjs'
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { isAbsolute, join, resolve } from 'node:path'
 // The isolated stage sets DSH_CONTEXT_BUILD_OUT so a regression build can never
@@ -11,7 +12,7 @@ if (process.env.DSH_CONTEXT_BUILD_OUT) {
   if (outdir === join(here, 'lib') || !isAbsolute(outdir)) throw new Error(`DSH_CONTEXT_BUILD_OUT must be an isolated absolute directory, got ${outdir}`)
 }
 await mkdir(outdir, { recursive: true })
-const rustTarget = resolve(outdir, '..', '.working-set-target')
+const rustTarget = process.env.DSH_CONTEXT_CARGO_TARGET || resolve(outdir, '..', '.working-set-target')
 execFileSync('cargo', ['build', '--manifest-path', 'rust/Cargo.toml', '--locked', '--release',
   '--target', 'wasm32-unknown-unknown', '--target-dir', rustTarget], { stdio: 'inherit' })
 const wasm = await readFile(join(rustTarget, 'wasm32-unknown-unknown/release/context_working_set.wasm'))
@@ -27,7 +28,8 @@ const shared = new Map(entries.map(name => [resolve('src', name + '.ts'), './' +
 const production = { minify: true, keepNames: true, charset: 'utf8', legalComments: 'eof' }
 const server = await build({ write: false, entryPoints: [...shared.keys()],
   outdir, platform: 'node', format: 'esm', bundle: true, packages: 'external', target: 'es2022', logLevel: 'warning',
-  define: { __CONTEXT_SERVER_FILES__: JSON.stringify([...shared.values()]) },
+  define: { __CONTEXT_SERVER_FILES__: JSON.stringify([...shared.values()]),
+    __CONTEXT_WASM_SHA256__: JSON.stringify(createHash('sha256').update(wasm).digest('hex')) },
   plugins: [{ name: 'reuse-server-entries', setup(builder) {
     builder.onResolve({ filter: /^\.\// }, ({ kind, path, resolveDir }) => {
       if (kind !== 'import-statement') return
@@ -42,7 +44,7 @@ const result = await build({ ...production, write: false, entryPoints: ['src/cli
   // Encode whitespace inside generated validation templates as string escapes.
   supported: { 'template-literal': false },
   banner: { js: 'window.__ModuleLoader__.load({id:"@missher/dsh-context-manager",factory:(require)=>{var module={exports:{}};var exports=module.exports;' }, footer: { js: 'return module.exports;}});' } })
-await mkdir('verification', { recursive: true })
+if (!process.env.CM_BUILD_REPORT) await mkdir('verification', { recursive: true })
 // esbuild records output keys relative to its working directory, so an absolute
 // DSH_CONTEXT_BUILD_OUT cannot be used as a literal key. Match the client output.
 const clientOutput = Object.keys(result.metafile.outputs).find(key => key === join(outdir, 'client.js') || key.endsWith('/client.js') || key === 'client.js')
@@ -68,4 +70,4 @@ for (const file of server.outputFiles) {
 }
 await writeArtifact(join(outdir, 'working-set.wasm'), wasm)
 await writeArtifact(clientPath, normalizedClient)
-await writeArtifact('verification/client-build.json', JSON.stringify({ outdir, normalizedPathComments, imports: result.metafile.outputs[clientOutput].imports }, null, 2) + '\n')
+await writeArtifact(process.env.CM_BUILD_REPORT || 'verification/client-build.json', JSON.stringify({ outdir, normalizedPathComments, imports: result.metafile.outputs[clientOutput].imports }, null, 2) + '\n')

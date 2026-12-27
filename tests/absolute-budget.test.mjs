@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { setImmediate as immediate } from 'node:timers/promises'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, copyFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -85,10 +85,13 @@ async function fixture(options = {}, policy = {}, seed = history()) {
   const { agent } = await ctx.agentLoop.createAgent(ctx, { sessionId: SessionId('subject'), seed, agentOptions: { provider: 'mock', model: 'million' } })
   return { ctx, adapter, agent, compactionHost }
 }
-async function nativeBasicFixture() {
+async function nativeBasicFixture(lateInstall = false) {
   const ctx = new Context()
   const storageRoot = await mkdtemp(join(tmpdir(), 'dsh-context-basic-cap-'))
-  ctx.provide('profileContext',{dir:storageRoot,installAnchor:fileURLToPath(new URL('../package.json',import.meta.url)),patchPath:fileURLToPath(new URL('../cordis.patch.yml',import.meta.url))})
+  const original = fileURLToPath(new URL('../package.json',import.meta.url))
+  const installAnchor = lateInstall ? join(storageRoot, 'late-install.json') : original
+  if (lateInstall) await copyFile(original, installAnchor)
+  ctx.provide('profileContext',{dir:storageRoot,installAnchor,patchPath:fileURLToPath(new URL('../cordis.patch.yml',import.meta.url))})
   ctx.effect(() => () => rm(storageRoot, { recursive: true, force: true }))
   await ctx.plugin(Storage)
   await ctx.plugin(StorageJson, { root: storageRoot })
@@ -104,7 +107,7 @@ async function nativeBasicFixture() {
   const adapter = new Adapter({ defaultMaxTokens: 8192 })
   ctx.llm.registerAdapter(['mock'], adapter)
   const { agent } = await ctx.agentLoop.createAgent(ctx, { sessionId: SessionId('basic-subject'), seed: history(), agentOptions: { provider: 'mock', model: 'million' } })
-  await drainUntil(() => ctx.contextManager.basicIdleSidecarState === 'active')
+  await drainUntil(() => ctx.contextManager.basicIdleSidecarState === (lateInstall ? 'blocked' : 'active'))
   return { ctx, adapter, agent, basic: ctx.get('compaction') }
 }
 const message = (text = '请完成当前任务；不要改动无关文件。') => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -290,3 +293,18 @@ for (const [mode, policy] of [['with an absolute budget', ABSOLUTE], ['without a
     } finally { t.mock.timers.reset(); await ctx.fiber.dispose() }
   })
 }
+
+test('late installation reports paused Context maintenance without replacing official Basic', async () => {
+  const {ctx, agent, adapter, basic} = await nativeBasicFixture(true)
+  try {
+    const status = ctx.contextManager.idleStatus(String(agent.id))
+    assert.equal(status.compression.mode,'native')
+    assert.equal(status.reasonCode,'startup_install_changed')
+    assert.equal(status.status,'failed')
+    assert.match(status.message,/重启/)
+    assert.ok(basic instanceof BasicCompactionEngine)
+    assert.ok(ctx.get('compaction') instanceof BasicCompactionEngine)
+    assert.equal(ctx.contextManager.cooperationReadout(agent).requestPressure,'unsupported')
+    assert.equal(adapter.summaries.length,0)
+  } finally {await ctx.fiber.dispose()}
+})

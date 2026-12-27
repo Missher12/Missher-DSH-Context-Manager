@@ -1,9 +1,10 @@
+import { contextKernel } from './working-set.ts'
 import { canonicalHeader, foldSurface } from './session-store.ts'
 import { deriveEventMessage, isSurfaceEvent, type SessionEvent, type SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction/checkpoint'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
-import { diagnosticsProjection } from './diagnostics.ts'
+import { diagnosticsProjection, foldCompactions } from './diagnostics.ts'
 import { categories, type Category, type ContentRow, type RequestRow } from './inspector-types.ts'
 
 /** Bounds analysis work; never silently analyse a suffix as the full context. */
@@ -34,7 +35,7 @@ function textOf(message: Message): string {
 
 /** Canonical positional replay, including replacements whose seq endpoints are reversed. */
 export function indexContext(events: readonly SessionEvent[], projections: readonly SessionMessageProjection[] = [],
-  memo?: WeakMap<SessionEvent, IndexedContent>) {
+  memo?: WeakMap<SessionEvent, IndexedContent>, diagnosticsMode: 'full' | 'compactions' = 'full') {
   if (events.length > MAX_EVENTS) throw new Error(`当前日志超过 ${MAX_EVENTS.toLocaleString()} 条记录的分析上限；未返回不完整的上下文。`)
   const surface = foldSurface(events, projections)
   const active = new Set<number>(surface.nodes)
@@ -46,23 +47,27 @@ export function indexContext(events: readonly SessionEvent[], projections: reado
   let header: ReturnType<typeof canonicalHeader> | undefined
   let headerSeq = -1
   let diagnostics = diagnosticsProjection.init()
-  const requests: RequestRow[] = []
+  const fold = diagnosticsMode === 'full' ? diagnosticsProjection.apply : foldCompactions
+  const recent: Extract<SessionEvent, {type: 'assistant/message'}>[] = []
   let requestCount = 0
   for (const event of events) {
-    diagnostics = diagnosticsProjection.apply(diagnostics, event)
+    diagnostics = fold(diagnostics, event)
     if (event.type === 'request/header') { header = canonicalHeader(event.data.header); headerSeq = event.seq }
     if (event.type !== 'assistant/message') continue
     for (const block of event.data.message.content) if (block.type === 'tool-call') calls.set(block.id, block.name)
-    if (event.surfaceOp !== 'append') continue
+    // Request details have a 200-row wire limit. Never trim the log used
+    // for costs, checkpoint lineage, or the total number of requests.
+    if (event.surfaceOp === 'append') recent[requestCount++ % 200] = event
+  }
+  const requests = Array.from({ length: recent.length }, (_, i): RequestRow => {
+    const event = recent[(requestCount - recent.length + i) % 200]!
     const usage = event.data.usage
     const input = usage && finite(usage.inputTokens) ? usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) : null
-    requests.push({ seq: event.seq, time: event.time, turn: event.data.turn, step: event.data.step,
+    return { seq: event.seq, time: event.time, turn: event.data.turn, step: event.data.step,
       provider: event.data.message.source.provider, model: event.data.message.source.model, input,
       output: usage && finite(usage.outputTokens) ? usage.outputTokens : null,
-      cacheRead: usage && finite(usage.cacheReadTokens) ? usage.cacheReadTokens : null })
-    requestCount++
-    if (requests.length > 200) requests.shift()
-  }
+      cacheRead: usage && finite(usage.cacheReadTokens) ? usage.cacheReadTokens : null }
+  })
   const indexed: IndexedContent[] = []
   let fixedPrices = surface.projectedMessages.size === 0
   for (const event of events) {
@@ -87,7 +92,8 @@ export function indexContext(events: readonly SessionEvent[], projections: reado
       : message.role === 'tool' ? 'tool'
       : source.kind === 'user' ? 'user' : 'inject'
     const firstText = message.content.find(block => block.type === 'text')
-    const title = category === 'summary' ? `压缩摘要 · 记录 ${event.seq}` : message.role === 'tool' ? `${toolName ?? '未记录工具名称'} · 工具结果`
+    const unverifiedRecall = source.kind === 'memory'
+    const title = unverifiedRecall ? '记忆注入 · 由记忆插件管理' : category === 'summary' ? `压缩摘要 · 记录 ${event.seq}` : message.role === 'tool' ? `${toolName ?? '未记录工具名称'} · 工具结果`
       : message.role === 'system' ? event.seq === lastSystem ? '当前系统指令' : '先前系统片段'
       : (firstText?.type === 'text' && preview(firstText.text)) || `${categories.find(item => item.id === category)!.label} · 记录 ${event.seq}`
     // Summary source events identify exact earlier events, never an inferred numerical range.
@@ -110,7 +116,7 @@ export function indexContext(events: readonly SessionEvent[], projections: reado
     }
     const entry: IndexedContent = { row: { id: `event:${event.seq}`, seq: event.seq, title: title.slice(0, 160),
       source: `${sourceName(message)}${!current ? ' · 已替换，查看记录原文' : ''}`.slice(0, 200),
-      category, tokens: estimateMessage(message), current, images: message.content.filter(block => block.type === 'image').length }, body: () => textOf(message),
+      category, tokens: estimateMessage(message), current, images: message.content.filter(block => block.type === 'image').length }, body: () => unverifiedRecall ? '无法核验记忆当前版本，未显示历史正文' : textOf(message),
       ...(sourceSeqs ? { sourceSeqs: [...sourceSeqs] } : {}) }
     if (fixedPrices && !sourceSeqs) reusable?.set(event, entry)
     indexed.push(entry)
@@ -129,7 +135,27 @@ export function indexContext(events: readonly SessionEvent[], projections: reado
   const parts = categories.map(({ id }) => ({ category: id, tokens: 0, count: 0 }))
   const buckets = new Map(parts.map(part => [part.category, part]))
   let activeCount = 0
-  for (const { row } of indexed) {
+  const compact = indexed.length >= 64 && indexed.length <= MAX_EVENTS
+    ? new Float64Array(indexed.length*2) : undefined
+  let totals: Float64Array | undefined
+  if(compact) {
+    const indices = new Map(parts.map((p,i)=>[p.category,i]))
+    let cursor = 0
+    for(const {row} of indexed) {
+      if (!row.current) continue
+      compact[cursor++] = indices.get(row.category) ?? -1
+      compact[cursor++] = row.tokens
+    }
+    totals = contextKernel(3,compact.subarray(0,cursor))
+  }
+  if(totals?.length === 64){
+    let cursor = 0
+    for(const part of parts){
+      part.count = totals[cursor++]!
+      part.tokens = totals[cursor++]!
+      activeCount += part.count
+    }
+  } else for (const { row } of indexed) {
     if (!row.current) continue
     const part = buckets.get(row.category)!
     part.count++

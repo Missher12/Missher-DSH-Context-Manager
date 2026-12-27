@@ -140,3 +140,11 @@ pub extern "C" fn working_spans(recent_budget: f64) -> usize {
 pub extern "C" fn working_result() -> *const f64 {
     LAYOUT.with_borrow(|layout| layout.result.as_ptr())
 }
+
+mod budget;
+mod context;
+mod manifest;
+mod order;
+
+mod pricing;
+mod search;

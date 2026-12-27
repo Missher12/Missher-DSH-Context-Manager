@@ -100,3 +100,11 @@ test('summary coverage requires every attempt to remain attributable and known',
   assert.equal(resolveSummaryCoverage(compactions, { since: 100, attempts: 2, unknownAttempts: 1, recent }), 'partial')
   assert.equal(resolveSummaryCoverage(compactions, undefined), 'unknown')
 })
+
+test('team partial zero is not a credible price when any member is unpriced', () => {
+  const zero = {status:'ready',totalTokens:0,tokensPartial:false,referenceCost:0,costPartial:false}
+  assert.equal(aggregateTeamUsage([zero]).referenceCost,0)
+  const result = aggregateTeamUsage([zero, {...zero,referenceCost:null,costPartial:true}])
+  assert.equal(result.costPartial,true)
+  assert.equal(result.referenceCost,null)
+})

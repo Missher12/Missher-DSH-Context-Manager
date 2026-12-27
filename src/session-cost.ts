@@ -1,5 +1,5 @@
-import { referencePrice } from './reference-price.ts'
-import { isOfficialDeepSeek, type Period, type Tariff, type HolidayYear } from './deepseek-period.ts'
+import { contextKernel } from './working-set.ts'
+import { isOfficialDeepSeek, type Period } from './deepseek-period.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Attribution, CostUsageGroup } from './efficiency.ts'
 
@@ -24,35 +24,7 @@ export interface SessionCostReadout {
   issues: SessionCostIssue[]
 }
 
-export interface RequestReferenceCostInput {
-  time: number
-  priceTime?: number
-  referenceCost?: { total: number | null; partial: boolean }
-  provider: string
-  model: string
-  routeKnown: boolean
-  uncachedInput: number | null
-  cacheRead: number | null
-  cacheWrite: number | null
-  output: number | null
-  maintenanceSuspect: boolean
-}
-
-/** Price one recorded settlement with the same route, period, and cache-write caveats as the session estimate. */
-export function estimateRequestReferenceCost(row: RequestReferenceCostInput, includeMaintenance = false, changes?: readonly Tariff[], calendars?: readonly HolidayYear[]): { total: number | null; partial: boolean } {
-  if (row.maintenanceSuspect && !includeMaintenance) return { total: null, partial: true }
-  const time = row.priceTime ?? row.time
-  if (!row.routeKnown || !isOfficialDeepSeek(row)) return { total: null, partial: true }
-  // A client displaying a historical row uses its server-side estimate from the same profile.
-  if (row.referenceCost) return row.referenceCost
-  const { price, period } = referencePrice(row, time, changes, calendars)
-  if (!price || period === 'unknown') return { total: null, partial: true }
-  const known = [row.uncachedInput, row.cacheRead, row.output].some(value => value !== null)
-  if (!known) return { total: null, partial: true }
-  const rates = period === 'offpeak' ? price.offpeak : price
-  const total = ((row.cacheRead ?? 0) * rates.cache + (row.uncachedInput ?? 0) * rates.input + (row.output ?? 0) * rates.output) / 1_000_000
-  return { total, partial: row.uncachedInput === null || row.cacheRead === null || row.output === null || row.cacheWrite === null || row.cacheWrite > 0 }
-}
+export { estimateRequestReferenceCost, type RequestReferenceCostInput } from './request-cost.ts'
 
 const BUCKETS = ['uncachedInput', 'cacheRead', 'cacheWrite', 'output'] as const
 
@@ -60,7 +32,44 @@ function groupTokens(group: CostUsageGroup): number {
   return BUCKETS.reduce((sum, key) => sum + group[key].sum, 0)
 }
 
+// Wire order mirrors rust/src/pricing.rs. A failed batch cannot leave partial
+// charges or issues in the caller's ledger. Small batches use the same JS path.
+const issueCodes: readonly SessionCostIssue[] = [
+  'missing-usage', 'maintenance-overlap', 'unknown-route', 'cache-write', 'unknown-period', 'unknown-price',
+]
+function priceBatch(groups: readonly CostUsageGroup[], issues: Set<SessionCostIssue>) {
+  if (groups.length < 8 || groups.length > 25000) return
+  const data = new Float64Array(groups.length * 12)
+  let i = 0
+  for (const g of groups) {
+    const rates = g.period === 'offpeak' ? g.price?.offpeak : g.price
+    data[i++] = (BUCKETS.some(k => g[k].missing > 0) ? 1 : 0)
+      | (g.maintenanceSuspect ? 2 : 0) | (g.routeKnown && isOfficialDeepSeek(g) ? 4 : 0)
+      | (g.cacheWrite.missing > 0 ? 8 : 0) | (g.price ? 16 : 0)
+      | (g.tariffSince === null ? 32 : 0) | (g.crossedPeriod ? 64 : 0)
+    data[i++] = g.period === 'peak' ? 0 : g.period === 'offpeak' ? 1 : 2
+    data[i++] = g.settledAttempts
+    data[i++] = g.withoutUsage
+    data[i++] = g.uncachedInput.reported + g.cacheRead.reported + g.output.reported
+    for (const k of BUCKETS) data[i++] = g[k].sum
+    data[i++] = rates?.cache ?? 0
+    data[i++] = rates?.input ?? 0
+    data[i++] = rates?.output ?? 0
+  }
+  const out = contextKernel(10, data)
+  if (!out || out.length < 4 || out.length > 4 + issueCodes.length ||
+    !out.every(Number.isFinite) || out[0]! < 0 || out[1]! < 0 ||
+    !Number.isInteger(out[2]) || out[2]! < 0 || out[2]! > groups.length ||
+    (out[3] !== 0 && out[3] !== 1)) return
+  const codes = out.subarray(4)
+  if (!codes.every(code => Number.isInteger(code) && code > 0 && code <= issueCodes.length)) return
+  for (const code of codes) issues.add(issueCodes[code-1]!)
+  return { peak: out[0]!, offpeak: out[1]!, pricedGroups: out[2]!, crossedPeriod: out[3] === 1 }
+}
+
 function priceGroups(groups: readonly CostUsageGroup[], issues: Set<SessionCostIssue>) {
+  const native = priceBatch(groups, issues)
+  if (native) return native
   let peak = 0
   let offpeak = 0
   let pricedGroups = 0
@@ -145,13 +154,17 @@ export function estimateSessionCost(attribution: Attribution): SessionCostReadou
     attempts: summary && !extra ? summary.attempts : recorded.attempts,
     ...(attribution.reconciliation?.recovered ? { recovered: attribution.reconciliation.recovered } : {}),
     unknownAttempts: summary?.unknownAttempts ?? recorded.missing,
-    cost: pricedSummary.pricedGroups > 0 ? pricedSummary.peak + pricedSummary.offpeak : null,
+    cost: pricedSummary.pricedGroups && (!issues.has('summary-unpriced') || pricedSummary.peak + pricedSummary.offpeak > 0)
+      ? pricedSummary.peak + pricedSummary.offpeak : null,
   }
   const peak = ordinary.peak + pricedSummary.peak
   const offpeak = ordinary.offpeak + pricedSummary.offpeak
   const pricedGroups = ordinary.pricedGroups + pricedSummary.pricedGroups
   if (attribution.differences.length > 0) issues.add('host-difference')
 
+  // A lower bound of zero carries no price information. Keep literal zero
+  // only when every relevant receipt is complete and priced.
+  const priced = pricedGroups > 0 && (!issues.size || peak + offpeak > 0)
   const hasRecords = attribution.mirrored.settledAttempts > 0 || recorded.attempts > 0 || (summary?.attempts ?? 0) > 0 || (hostTokens ?? 0) > 0
   return {
     hasRecords,
@@ -161,9 +174,9 @@ export function estimateSessionCost(attribution: Attribution): SessionCostReadou
     requestTokensPartial,
     summary: summaryReadout,
     ...(ordinary.crossedPeriod || pricedSummary.crossedPeriod ? { crossedPeriod: true } : {}),
-    peak: pricedGroups > 0 ? peak : null,
-    offpeak: pricedGroups > 0 ? offpeak : null,
-    total: pricedGroups > 0 ? peak + offpeak : null,
+    peak: priced ? peak : null,
+    offpeak: priced ? offpeak : null,
+    total: priced ? peak + offpeak : null,
     partial: issues.size > 0,
     issues: [...issues],
   }

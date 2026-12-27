@@ -1,4 +1,4 @@
-import { HEADER_FIELDS, SPAN_FIELDS, prepareWasmLayout } from './working-set-wasm.ts'
+import { contextKernel, HEADER_FIELDS, SPAN_FIELDS, prepareWasmLayout } from './working-set-wasm.ts'
 
 /** Select whole balanced groups from the effective surface, never from shadowed history. */
 export interface WorkingNode {
@@ -82,6 +82,11 @@ export function continuationHeadroom(input: HeadroomInput): ContinuationHeadroom
   const incoming = Math.max(0, Math.min(Number.isFinite(input.incomingTokens) ? input.incomingTokens : 0, window))
   const projectedGrowth = growth
   const projectionCapped = false
+  const rust=contextKernel(5,Float64Array.of(window,admission,growth,incoming))
+  if(rust?.length===3){
+    const required=rust[0]!, limit=rust[1]!
+    return {tokens:required,required,limit,projectedGrowth,projectionCapped,inputMargin:rust[2]!,sufficient:required<=limit}
+  }
   const typical = growth > 0 ? growth : Math.max(1024, Math.floor(window * 0.005))
   // A one-off new task is already present in `total` and is kept protected.
   // Include only a bounded 5% measurement-error margin from its size; never
@@ -204,7 +209,9 @@ function planSpan(nodes: readonly WorkingNode[], limits: WorkingLimits, upper: n
     : limits.aggregateCheckpointTokens - retainedCheckpoints - reservedCheckpoints
   const room = upper - remaining - FRAMING_TOKENS
   const checkpointRoom = checkpointAvailable === Infinity ? Infinity : checkpointAvailable - FRAMING_TOKENS
-  const cap = Math.floor(Math.min(limits.summaryTokens, room, tokens * 0.5, checkpointRoom))
+  const native = contextKernel(7,Float64Array.of(upper,remaining,FRAMING_TOKENS,
+    checkpointAvailable === Infinity ? Number.MAX_VALUE : checkpointAvailable,limits.summaryTokens,tokens,limits.total))
+  const cap = native?.[0] ?? Math.floor(Math.min(limits.summaryTokens, room, tokens * 0.5, checkpointRoom))
   if (!(cap >= 256 && tokens - cap - FRAMING_TOKENS >= minimumGain(limits.total))) return undefined
   const admissionCeiling = Math.min(limits.admission - 1, limits.hard - 1)
   const completionTarget = limits.completionTarget
@@ -228,11 +235,24 @@ function planWithTail(
 ): WorkingPlan | undefined {
   const { tail, retainedTokens, spans } = spansAfterTail(groups, recentTokens)
   let best: WorkingPlan | undefined
+  const sums = { fixed:0, recent:0, fixedCheckpoints:0, recentCheckpoints:0, selectable:0 }
+  let exact = true
+  for (let i=0;i<groups.length;i++) {
+    const g=groups[i]!
+    if (!Number.isSafeInteger(g.tokens) || !Number.isSafeInteger(g.checkpointTokens)) {exact=false;break}
+    if(g.fixed){sums.fixed+=g.tokens;sums.fixedCheckpoints+=g.checkpointTokens}
+    else if(tail.has(i)){sums.recent+=g.tokens;sums.recentCheckpoints+=g.checkpointTokens}
+    else sums.selectable+=g.tokens
+  }
+  exact &&= Number.isSafeInteger(sums.fixed+sums.recent+sums.selectable)
   for (const { firstGroup, lastGroup, tokens, checkpointTokens } of spans) {
     // Preserve the original summation order for prices that cannot be represented as exact integers.
     let fixed = 0, recent = 0, unselected = 0
     let fixedCheckpoints = 0, recentCheckpoints = 0
-    for (let index = 0; index < groups.length; index++) {
+    if (exact) {
+      ;({fixed,recent,fixedCheckpoints,recentCheckpoints}=sums)
+      unselected=sums.selectable-tokens
+    } else for (let index = 0; index < groups.length; index++) {
       const group = groups[index]!
       if (group.fixed) { fixed += group.tokens; fixedCheckpoints += group.checkpointTokens }
       else if (index < firstGroup || index > lastGroup) {
@@ -254,7 +274,7 @@ function planWithWasm(
   const layout = prepareWasmLayout(nodes)
   if (layout === null) return undefined
   for (const budget of budgets) {
-    const records = layout(budget)
+    const records = layout(budget)?.slice() ?? null
     if (records === null) return undefined
     const [surfaceTokens, surfaceCheckpoints, fixed, fixedCheckpoints, recent, recentCheckpoints, selectableTokens] = records
     const activeCheckpoints = limits.activeCheckpointTokens ?? surfaceCheckpoints!
@@ -351,3 +371,4 @@ export function validateWorkingCandidate(plan: WorkingPlan, replacementTokens: n
   }
   return after
 }
+export { contextKernel, manifestRows } from './working-set-wasm.ts'

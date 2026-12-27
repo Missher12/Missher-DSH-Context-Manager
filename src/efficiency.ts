@@ -1,3 +1,4 @@
+import { contextKernel } from './working-set.ts'
 /**
  * Read-only cost/efficiency attribution over a session log.
  *
@@ -43,7 +44,7 @@ import type {} from '@deepseek-ai/dsh-llm-retry'
 import type {} from '@deepseek-ai/dsh-compaction/types'
 import { isOfficialDeepSeek } from './deepseek-period.ts'
 import { referencePrice, type BillingPeriod } from './reference-price.ts'
-import { tariffAt, type ModelPrice, type HolidayYear, type Tariff } from './deepseek-period.ts'
+import { priceGap, tariffAt, type ModelPrice, type HolidayYear, type Tariff } from './deepseek-period.ts'
 
 /** The Host's cumulative projection, accepted as the authoritative total. */
 export interface HostUsageReference {
@@ -288,7 +289,30 @@ function digest(value: string): string { return createHash('sha256').update(valu
 function totalsOf(slots: readonly Slot[], retries: number) {
   const fields = counters(), inclusive = emptyField()
   let measuredRead = 0, maintenanceSuspects = 0
-  for (const { sample, suspect } of slots) {
+  let summary: Float64Array | undefined
+  if (slots.length >= 64 && slots.length <= 50000) {
+    const buffer = new Float64Array(slots.length * 5)
+    let i = 0
+    for (const {sample, suspect} of slots) {
+      buffer[i++] = sample.uncachedInput ?? -1
+      buffer[i++] = sample.cacheRead ?? -1
+      buffer[i++] = sample.cacheWrite ?? -1
+      buffer[i++] = sample.output ?? -1
+      buffer[i++] = suspect ? 1 : 0
+    }
+    summary = contextKernel(1,buffer)
+  }
+  if (summary?.length === 18) {
+    let i = 0
+    for (const field of [fields.uncachedInput,fields.cacheRead,fields.cacheWrite,fields.output,inclusive]){
+      field.sum = summary[i++]!
+      field.reported = summary[i++]!
+      field.missing = summary[i++]!
+    }
+    fields.withoutUsage = summary[15]!
+    maintenanceSuspects = summary[16]!
+    measuredRead = summary[17]!
+  } else for (const { sample, suspect } of slots) {
     if (suspect) maintenanceSuspects++
     if (!accumulate(fields, sample)) continue
     // Hit ratio and inclusive input use only settlements reporting all three inputs.
@@ -324,7 +348,7 @@ function costUsageOf(slots: Iterable<PricedSample>, changes?: readonly Tariff[],
     let group = previous
     if (!group || minute !== nextMinute || slot.provider !== group.provider || slot.model !== group.model
       || slot.routeKnown !== group.routeKnown || slot.suspect !== group.maintenanceSuspect
-      || (changes?.length && slot.routeKnown && isOfficialDeepSeek(slot) && (tariffAt(slot.priceTime, changes)?.since ?? null) !== group.tariffSince)) {
+      || (changes?.length && slot.routeKnown && isOfficialDeepSeek(slot) && (priceGap(slot.priceTime,changes) ? null : tariffAt(slot.priceTime, changes)?.since ?? null) !== group.tariffSince)) {
       const quote = referencePrice(slot, slot.priceTime, changes, calendars)
       const key = JSON.stringify([quote.period, quote.tariffSince, slot.provider, slot.model, slot.routeKnown, slot.suspect])
       group = groups.get(key)
@@ -354,6 +378,8 @@ function costUsageOf(slots: Iterable<PricedSample>, changes?: readonly Tariff[],
  */
 export function attributeSession(events: readonly SessionEvent[], options: {
   readonly host?: HostUsageReference
+  /** On full-history reads a fork starts independent requests, even for reused turn/step IDs. */
+  readonly forkAt?: number
   readonly summary?: SummaryReference
   readonly evidence?: readonly SummaryEvidence[]
   readonly tariffs?: readonly Tariff[]
@@ -376,16 +402,22 @@ export function attributeSession(events: readonly SessionEvent[], options: {
   const summaries = new Map<string, PricedSample>()
   const ended = new Set<string>()
   const retryIndex = new Map<string, number>()
-  const changes: BudgetChange[] = []
-  let fingerprint: Fingerprint | undefined
-  let lastSystem: string | undefined
   // Last observed request route. A bare `assistant/attempt` carries only
   // turn/step/stream — no message, no source — so an attempt is attributed to
   // the route of the request it belongs to, or to explicit `unknown`.
   let route: { provider: string; model: string } | undefined
   let retries = 0
 
+  const fork = options.forkAt ? events[options.forkAt] : undefined
   for (const event of events) {
+    if (event === fork) {
+      open.clear()
+      retryIndex.clear()
+      openTurns.clear()
+      compactionTurns.clear()
+      summaryStarts.clear()
+      route = undefined
+    }
     if (event.type === 'compaction/start') {
       compactionTurns.set(event.data.compactionId, event.data.turn)
       summaryStarts.set(event.data.compactionId, event.time)
@@ -427,36 +459,9 @@ export function attributeSession(events: readonly SessionEvent[], options: {
       if (previous !== undefined) open.delete(key)
       continue
     }
-    if (fingerprintEnabled && event.type === 'system/message' && event.surfaceOp === 'append') {
-      const text = systemPromptText(event)
-      if (text !== undefined && text.length > 0) lastSystem = text
-      continue
-    }
     if (event.type === 'request/header') {
-      const header = canonicalHeader(event.data.header)
-      const tools = header.tools ?? []
-      const config = header.config
-      route = { provider: config.provider, model: config.model }
-      // The prefix diagnostics switch: off means no fingerprint is collected,
-      // compared or reported. Route attribution and every usage number below
-      // are unaffected, which is what the setting promises.
-      if (!fingerprintEnabled) { fingerprint = undefined; continue }
-      const described: Fingerprint = {
-        prefix: digest(JSON.stringify([config.provider, config.model, config.reasoningEffort ?? null, config.maxTokens ?? null,
-          config.temperature ?? null, lastSystem ?? ''])),
-        toolSchema: digest(JSON.stringify(tools.map(tool => [tool.name, tool.description, tool.parameters]))),
-        toolOrder: digest(tools.map(tool => tool.name).join('\u0000')),
-        tools: tools.length, systemChars: lastSystem?.length ?? 0,
-      }
-      const changed: BudgetChange['changed'][number][] = []
-      if (fingerprint !== undefined) {
-        if (fingerprint.prefix !== described.prefix) changed.push('prefix')
-        if (fingerprint.toolSchema !== described.toolSchema) changed.push('toolSchema')
-        if (fingerprint.toolOrder !== described.toolOrder) changed.push('toolOrder')
-      }
-      if (changed.length > 0) changes.push({ seq: event.seq, time: event.time, changed,
-        note: '请求前缀组成部分发生变化；这与缓存行为相关，但不是缓存未命中的原因证明' })
-      fingerprint = described
+      const { provider, model } = canonicalHeader(event.data.header).config
+      route = { provider, model }
       continue
     }
     if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
@@ -526,9 +531,46 @@ export function attributeSession(events: readonly SessionEvent[], options: {
     summaryUsage: costUsageOf(summaries.values(), options.tariffs, options.calendars),
     cacheHitRatio,
     requests: rows,
-    fingerprint: fingerprint ?? null,
-    changes: changes.slice(-16),
+    ...(fingerprintEnabled ? prefixDetails(events) : {fingerprint:null,changes:[]}),
   }
 }
 
 function emptySample(): Sample { return { uncachedInput: null, cacheRead: null, cacheWrite: null, output: null } }
+
+// Read only the request headers and system strings when diagnostics are requested.
+// A fee-first snapshot upgrades in place without replaying settled attempts.
+export function prefixDetails(events: readonly SessionEvent[]): Pick<Attribution,'fingerprint'|'changes'> {
+  const changes: BudgetChange[] = []
+  let fingerprint: Fingerprint | undefined
+  let lastSystem: string | undefined
+  for (const event of events) {
+    if (event.type === 'system/message' && event.surfaceOp === 'append') {
+      const text = systemPromptText(event)
+      if (text !== undefined && text.length > 0) lastSystem = text
+      continue
+    }
+    if (event.type === 'request/header') {
+      const header = canonicalHeader(event.data.header)
+      const tools = header.tools ?? []
+      const config = header.config
+      const described: Fingerprint = {
+        prefix: digest(JSON.stringify([config.provider, config.model, config.reasoningEffort ?? null, config.maxTokens ?? null,
+          config.temperature ?? null, lastSystem ?? ''])),
+        toolSchema: digest(JSON.stringify(tools.map(tool => [tool.name, tool.description, tool.parameters]))),
+        toolOrder: digest(tools.map(tool => tool.name).join('\u0000')),
+        tools: tools.length, systemChars: lastSystem?.length ?? 0,
+      }
+      const changed: BudgetChange['changed'][number][] = []
+      if (fingerprint !== undefined) {
+        if (fingerprint.prefix !== described.prefix) changed.push('prefix')
+        if (fingerprint.toolSchema !== described.toolSchema) changed.push('toolSchema')
+        if (fingerprint.toolOrder !== described.toolOrder) changed.push('toolOrder')
+      }
+      if (changed.length > 0) changes.push({ seq: event.seq, time: event.time, changed,
+        note: '请求前缀组成部分发生变化；这与缓存行为相关，但不是缓存未命中的原因证明' })
+      fingerprint = described
+      continue
+    }
+  }
+  return {fingerprint: fingerprint ?? null, changes:changes.slice(-16)}
+}

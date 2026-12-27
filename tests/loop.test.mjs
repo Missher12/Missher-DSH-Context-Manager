@@ -178,7 +178,7 @@ const pressureBatchSystemPrompt = {
 async function fixture(options = {}, policy = {}, seed = history()) {
   const ctx = new Context()
   const storageRoot = options.storageRoot ?? await mkdtemp(join(tmpdir(), 'dsh-context-loop-'))
-  ctx.provide('profileContext',{dir:storageRoot,installAnchor:fileURLToPath(new URL('../package.json',import.meta.url)),patchPath:fileURLToPath(new URL('../cordis.patch.yml',import.meta.url))})
+  ctx.provide('profileContext',{dir:storageRoot,installAnchor:options.installAnchor ?? fileURLToPath(new URL('../package.json',import.meta.url)),patchPath:fileURLToPath(new URL('../cordis.patch.yml',import.meta.url))})
   ctx.effect(() => () => options.keepStorage ? undefined : rm(storageRoot, { recursive: true, force: true }))
   await ctx.plugin(Storage)
   await ctx.plugin(StorageJson, { root: storageRoot })
@@ -2754,4 +2754,95 @@ for (const [variant, hot, size, changes] of [
     }
     await assertPhysicalSessionRestore(agent.session)
   } finally { await ctx.fiber.dispose() }
+})
+
+test('late installation blocks enhanced compaction before dispatch; unrelated startup failures are distinct', async () => {
+  for (const changed of [true,false]) {
+    const root = await mkdtemp(join(tmpdir(),'context-proof-'))
+    const installAnchor = join(root,'package.json')
+    if (changed) await writeFile(installAnchor,'{}')
+    const {ctx,agent,adapter} = await fixture({installAnchor},{},history(28000))
+    try {
+      const before = agent.session.deriveMessages()
+      const status = idleState(ctx,agent)
+      assert.equal(status.status,'failed')
+      assert.equal(ctx.contextManager.cooperationReadout(agent).requestPressure,'unsupported')
+      assert.equal(status.reasonCode,changed ? 'startup_install_changed' : 'startup_blocked')
+      assert.equal(status.emergency,undefined)
+      assert.equal(status.recovery,undefined)
+      const revision = agent.session.snapshotEvents().length
+      await assert.rejects(ctx.compaction.compactNow(agent,new AbortController().signal),/启动|核验|尚未就绪/)
+      assert.equal(agent.session.snapshotEvents().length,revision)
+      assert.deepEqual(agent.session.deriveMessages(),before)
+      assert.equal(adapter.summaries.length,0)
+      assert.equal(adapter.requests.length,0)
+    } finally {await ctx.fiber.dispose();await rm(root,{recursive:true,force:true})}
+  }
+})
+
+test('continuity: three compactions carry the latest corrections and resume each queued input once after pressure and reopen', {timeout:45000}, async () => {
+  const rule = '未经同意不得上传安装包'
+  const old = '决定：验收环境=测试'
+  const preview = '更正：验收环境改用预览'
+  const current = '验收环境改回本地'
+  const pending = '待办：复核费用'
+  const cancelled = '取消待办：发送报告'
+  const active = message('继续执行第三轮验收')
+  const first = message('再检查一次'), second = message('再检查一次'), removed = message('已撤回的输入')
+  const policy = {capacityMode:'percent',recentPercent:0.5,summaryPercent:6,idleEnabled:false}
+  const store = await fixture({contextWindow:32000,persistSession:true,keepStorage:true,
+    mainText:(_,n)=>n===5 ? 'z'.repeat(68000) : n===1 || n===3 ? 'z'.repeat(20000) : '收到',
+    checkpointText:(_,n)=>JSON.stringify({goal:'核对状态',constraints:n===2?[old]:[],
+      completed:[],pending:[],evidence:[],next:n===3?preview:'继续验收',uncertainties:[]}),
+    pause:async()=>{
+      if (adapter.summaries.length !== 3) return
+      agent.followup(first); agent.followup(removed); agent.followup(second)
+      agent.inbox.splice('next-turn',1,1,[])
+    }},policy,[])
+  const {ctx,agent,adapter} = store
+  const text = messages=>messages.flatMap(m=>m.content.filter(b=>b.type==='text').map(b=>b.text)).join('\n')
+  const send = async line=>{agent.followup(message(line));await agent.whenIdle();completed(agent)}
+  let restored
+  try {
+    for (const lines of [[rule,old,pending,'待办：发送报告'],[preview,cancelled]]) {
+      await send(lines.join('\n'))
+      await send('继续核对')
+      assert.ok(await ctx.compaction.compactNow(agent,new AbortController().signal))
+    }
+    await send(current)
+    await send('核对验收结果')
+    assert.equal(adapter.summaries.length,2)
+    changePolicy(ctx,{triggerPercent:50})
+    agent.followup(active); await agent.whenIdle(); completed(agent)
+    assert.equal(adapter.summaries.length,3)
+    const ids = [active.id,first.id,second.id]
+    const selected = new Set([...ids,removed.id])
+    const admitted = session=>session.snapshotEvents().filter(e=>e.type==='user/message' && selected.has(e.data.id)).map(e=>e.data.id)
+    assert.deepEqual(admitted(agent.session),ids)
+    assert.deepEqual(adapter.requests.slice(6).map(r=>r.messages.filter(m=>selected.has(m.id)).map(m=>m.id)),ids.map((_,i)=>ids.slice(0,i+1)))
+    assert.equal(agent.inbox.nextStep.length+agent.inbox.nextTurn.length,0)
+    const check = messages=>{
+      const visible = text(messages)
+      for (const item of [rule,current,pending,cancelled]) assert.ok(visible.includes(item),'missing '+item)
+      for (const item of [old,preview,'待办：发送报告','已撤回的输入']) {
+        assert.ok(!visible.replaceAll(cancelled,'').includes(item),'stale '+item)
+      }
+    }
+    check(adapter.requests[6].messages)
+    await ctx.sessions.flush(agent.session)
+    await assertPhysicalSessionRestore(agent.session)
+    await ctx.fiber.dispose()
+    restored=await fixture({contextWindow:32000,persistSession:true,keepStorage:true,storageRoot:store.storageRoot,skipCreate:true},policy)
+    const {agent:resumed}=await restored.ctx.agents.resume({resumeSessionId:SessionId('subject'),agentOptions:{provider:'mock',model:'large'}})
+    resumed.followup(message('回到上次的任务'));await resumed.whenIdle();completed(resumed)
+    assert.deepEqual(admitted(resumed.session),ids)
+    assert.equal(restored.adapter.requests.length,1)
+    check(restored.adapter.requests[0].messages)
+    assert.equal(restored.adapter.summaries.length,0)
+    assert.equal(resumed.session.snapshotEvents().filter(e=>e.type==='compaction/summary').length,3)
+  } finally {
+    await restored?.ctx.fiber.dispose()
+    await ctx.fiber.dispose()
+    await rm(store.storageRoot,{recursive:true,force:true})
+  }
 })

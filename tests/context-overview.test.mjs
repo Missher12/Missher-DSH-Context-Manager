@@ -18,7 +18,7 @@ const primitives = {
   Tooltip: ({ children }) => children,
 }
 const uiBuild = buildSync({
-  stdin: { contents: "export * from './inspector-view.tsx'; export {readStoredContent} from './summary-content.ts'", resolveDir: sourceRoot },
+  stdin: { contents: "export * from './inspector-view.tsx'; export {Pages} from './pages.tsx'; export {CompactionRecords} from './inspector-charts.tsx'; export {inspectorText} from './inspector-locales.ts'; export {readStoredContent} from './summary-content.ts'", resolveDir: sourceRoot },
   outfile: '/virtual/context-overview-ui.cjs', bundle: true, platform: 'browser', format: 'cjs', jsx: 'automatic', target: 'es2022',
   external: ['react', 'react/*', 'react-dom', 'react-dom/*', '@deepseek-ai/dsh-client-ui-primitives'], loader: { '.css': 'text' },
   tsconfigRaw: { compilerOptions: { target: 'ES2022' } }, write: false,
@@ -401,4 +401,63 @@ test('a delayed second page cannot replace the summary for a different session',
     await act(async () => delayed.finish())
     assert.equal(document.querySelector('.cmv-summary-preview [data-field="goal"] p').textContent, 'New session goal')
   } finally { await h.close() }
+})
+
+test('compaction details show inherited tokens without charging them, and keep missing receipts unknown', async () => {
+  const dom = new JSDOM('<div id="root"></div>', {url:'http://localhost'})
+  globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const root = createRoot(document.getElementById('root'))
+  const request = {seq:5,time:Date.parse('2026-12-18T09:30:00+08:00'),turn:1,step:1,retry:0,
+    routeKnown:true,provider:'deepseek-account',model:'deepseek-flash',uncachedInput:1000,cacheRead:0,cacheWrite:0,
+    output:5,inherited:true,referenceCost:{total:null,partial:false}}
+  const render = async requests => {
+    const data = {...base, cutSeq:7, compactions:[applied({startSeq:1, checkpointSeq:4})], efficiency:{requests}}
+    await act(async () => root.render(React.createElement(client.Pages,null,
+      React.createElement(client.CompactionRecords,{data,t:client.inspectorText(),openLatest:0}))))
+    return document.querySelector('.cmv-compaction-request-row').parentElement
+  }
+  try {
+    const child = {...request,seq:6,inherited:undefined,uncachedInput:500,referenceCost:undefined}
+    const range = await render([request,child])
+    assert.match(range.querySelector('p').textContent,/1\.5K Token.*官方渠道估价 ¥0\.00104/)
+    assert.match(range.querySelector('small').textContent,/继承自父会话/)
+    assert.doesNotMatch(range.querySelector('p').textContent,/≥/)
+    const parentOnly = await render([request])
+    assert.match(parentOnly.querySelector('p').textContent,/继承自父会话/)
+    assert.doesNotMatch(parentOnly.textContent,/¥|未提供价格/)
+    const unknown = await render([{...child,uncachedInput:null,output:null,cacheRead:null,cacheWrite:null}])
+    assert.match(unknown.textContent,/— Token/)
+    assert.doesNotMatch(unknown.textContent,/¥0|≥ 0 Token/)
+  } finally {
+    await act(async () => root.unmount())
+    dom.window.close(); delete globalThis.window; delete globalThis.document
+  }
+})
+
+test('startup pause appears in the active context and clears on recovery without leaking into another session', async () => {
+  let reasonCode = 'startup_install_changed'
+  const compression = {mode:'enhanced',hostCapability:'supported',reason:'Context active'}
+  const h = harness({
+    inspect: async q=>({...base,...q,compression,admission:{tokens:500,logRevision:6,baseline:'usage',window:96000,outputReserve:8192}}),
+    idleStatus: async ({sessionId})=>sessionId === 's1' && reasonCode
+      ? {status:'failed',dueAt:null,reasonCode,compression,message:'private system detail'}
+      : {status:'waiting',dueAt:null,compression,message:''},
+  })
+  const panel = () => document.querySelector('.cmv-meta').textContent
+  try {
+    await h.render('s1'); await h.settle()
+    assert.match(panel(),/压缩已暂停.*重启 DSH/)
+    assert.doesNotMatch(panel(),/private system detail/)
+    assert.doesNotMatch(document.querySelector('.cmv-quick').textContent,/预计可继续执行/)
+    await h.render('s2'); await h.settle()
+    assert.doesNotMatch(panel(),/重启 DSH/)
+    reasonCode = 'startup_blocked'
+    await h.render('s1'); await h.settle()
+    assert.match(panel(),/启动核验未通过/)
+    assert.doesNotMatch(panel(),/安装文件.*变化/)
+    reasonCode = undefined
+    await act(async () => h.tick()); await h.settle()
+    assert.doesNotMatch(panel(),/重启 DSH|启动核验未通过/)
+    assert.match(document.querySelector('.cmv-quick').textContent,/预计可继续执行/)
+  } finally {await h.close()}
 })

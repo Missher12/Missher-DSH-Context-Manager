@@ -32,7 +32,7 @@ export interface RatePair { peak: TokenRates; offpeak: TokenRates }
 export interface PeakRule { from: number; to: number; windows: [number, number][] }
 export interface HolidayYear { year: number; dates: string[] }
 export const STANDARD_RULE: PeakRule = { from: 1, to: 5, windows: [[540, 720], [840, 1080]] }
-export interface Tariff { since: number; flash: RatePair; pro: RatePair; rule: PeakRule }
+export interface Tariff { observedAfter?: number; since: number; flash: RatePair; pro: RatePair; rule: PeakRule }
 export interface ModelPrice extends TokenRates { name: string; offpeak: TokenRates }
 export interface PricingStatus { checkedAt: number | null; nextCheckAt: number; tariff: Tariff; calendars: HolidayYear[] }
 
@@ -135,4 +135,16 @@ export function describeRule(rule: PeakRule = STANDARD_RULE) {
 export function beijingTime(now: number): string {
   const date = new Date(now + BEIJING_OFFSET)
   return `${date.getUTCMonth() + 1}月${date.getUTCDate()}日 ${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')}`
+}
+
+// These are observation bounds, not a claim about a provider's effective time.
+export function priceGap(time:number, changes:readonly Tariff[] = []) {
+  let lo=0, hi=changes.length
+  while(lo<hi) {
+    const mid=(lo+hi)>>>1
+    if(changes[mid]!.since<=time) lo=mid+1
+    else hi=mid
+  }
+  const previous=changes[lo]?.observedAfter
+  return previous !== undefined && time > previous
 }

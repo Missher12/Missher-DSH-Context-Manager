@@ -61,7 +61,7 @@ export function idleStatusSchema() { return z.object({
   capacity: z.object({ windowTokens: count, admission: count, upper: count, resumeHeadroom: count, requiredResumeHeadroom: count,
     resumeHeadroomLimit: count, recentGrowth: count, protectedTokens: count, totalTokens: count, incomingTokens: count }).strict().optional(),
 }) }
-export function inspectQuerySchema() { return z.object({ sessionId, atSeq: seq.nullable(), offset: count, category: z.union([category, z.literal('all')]), group: z.enum(['summary', 'tool', 'message', 'instruction']).optional(), search: z.string().max(200), sort: z.enum(['size', 'position']), archived: z.boolean() }).strict() }
+export function inspectQuerySchema() { return z.object({ preview: z.literal(true).optional(), sessionId, atSeq: seq.nullable(), offset: count, category: z.union([category, z.literal('all')]), group: z.enum(['summary', 'tool', 'message', 'instruction']).optional(), search: z.string().max(200), sort: z.enum(['size', 'position']), archived: z.boolean() }).strict() }
 export const sessionUsageQuerySchema = idleQuerySchema
 export const teamUsageQuerySchema = idleQuerySchema
 export function teamUsageReadoutSchema() { return z.object({
@@ -115,7 +115,7 @@ const efficiencySchema = () => z.object({
     attempts: count, unknownAttempts: count, purposeSplit: z.literal(false), note: z.string().min(1).max(600) }).strict().nullable(),
   maintenanceSuspects: count,
   cacheHitRatio: z.number().min(0).max(1).nullable(),
-  requests: z.array(z.object({ seq, time: count, priceTime: count.optional(),
+  requests: z.array(z.object({ seq, time: count, inherited: z.literal(true).optional(), priceTime: count.optional(),
     referenceCost: z.object({ total: z.number().finite().nonnegative().nullable(), partial: z.boolean() }).strict().optional(), turn: count, step: count, settledBy: z.enum(['message', 'attempt']),
     routeKnown: z.boolean(), retry: count, provider: z.string().max(200), model: z.string().max(200),
     uncachedInput: count.nullable(), cacheRead: count.nullable(), cacheWrite: count.nullable(), output: count.nullable(),
@@ -159,6 +159,7 @@ export function inspectionSchema() { return z.object({
   goal: goalReadoutSchema().optional(),
   compression: compactionReadoutSchema().optional(),
   pressureHistory: z.array(z.object({ seq, time: count, tokens: count.nullable(), window: count.nullable(), kind: z.enum(['reply', 'replace', 'current']) })).max(40),
+  isPreview: z.literal(true).optional(),
   rows: z.array(contentRowSchema).max(50),
   total: count, offset: count, pageSize: count, activeCount: count, archivedCount: count,
   requests: z.array(z.object({ seq, time: count, turn: count, step: count, provider: z.string(), model: z.string(), input: count.nullable(), output: count.nullable(), cacheRead: count.nullable() })).max(200),

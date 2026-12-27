@@ -156,7 +156,7 @@ export function resolveContextCompactionPath(probe: HostCapabilityProbe,
   return { path: 'unknown', state: 'unknown', reasonCode: 'host-capability-unknown' }
 }
 
-export type ContextEngineStartupState = { state: 'ready' } | { state: 'blocked'; reason: string }
+export type ContextEngineStartupState = { state: 'ready' } | { state: 'blocked'; reason: string; installChanged?: true }
 
 /** Fail closed when the isolated engine does not expose a valid startup proof. */
 export function readContextEngineStartupState(engine: unknown): ContextEngineStartupState {
@@ -167,7 +167,9 @@ export function readContextEngineStartupState(engine: unknown): ContextEngineSta
     if (proof && typeof proof === 'object' && (proof as { ready?: unknown }).ready === true) return { state: 'ready' }
     const reason = proof && typeof proof === 'object' && typeof (proof as { reason?: unknown }).reason === 'string'
       ? (proof as { reason: string }).reason.trim() : ''
-    return { state: 'blocked', reason: reason || '隔离引擎启动核验未通过' }
+    const changed = proof && typeof proof === 'object' && (proof as { ready?: unknown }).ready === false
+      && (proof as { installChanged?: unknown }).installChanged === true
+    return { state: 'blocked', reason: reason || '隔离引擎启动核验未通过', ...(changed ? { installChanged: true as const } : {}) }
   } catch (error) {
     return { state: 'blocked', reason: `读取隔离引擎启动核验失败：${error instanceof Error ? error.message : String(error)}` }
   }
@@ -236,7 +238,7 @@ export function resolveCompactionHost(ctx: Context): HostCapabilityProbe {
   return { state: 'supported', capability: candidate as CompactionHostV1, reasonCode: 'supported', missingInterfaces: [] }
 }
 
-function activeCompactionService(ctx: Context, agentContext?: Context, agent?: unknown): unknown {
+export function activeCompactionService(ctx: Context, agentContext?: Context, agent?: unknown): unknown {
   if (agent !== undefined) {
     let registry: unknown
     try { registry = ctx.get('agentPresets') } catch { registry = undefined }

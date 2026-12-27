@@ -71,7 +71,10 @@ function prepare(deps: Dependencies, session: Session, start: SessionSeq, end: S
   if (!isDeepStrictEqual(priced.map(n => n.seq), span.seqs)) throw new SurfaceChangedError('上下文计量与压缩选区不一致')
   const head = session.eventAt(session.surface.nodes[0]!)
   const system = head?.type === 'system/message' ? session.deriveEventMessage(head) : null
-  const messages = span.seqs.map(seq => session.deriveEventMessage(session.eventAt(seq)!)).filter((m): m is Message => m !== null)
+  // Memory owns recall and revocation. An ephemeral recall has no durable
+  // revision grant. Keep its event for accounting but never embed its body.
+  const messages = span.seqs.map(seq => session.deriveEventMessage(session.eventAt(seq)!))
+    .filter((m): m is Message => m !== null && !(m.role === 'user' && String(m.source.kind) === 'memory'))
   const tools = session.requestHeader()?.tools
   return { ...span, measurement, priced,
     shadowedTokenCount: priced.reduce((n, row) => n + row.heuristicTokens, 0),
