@@ -30,6 +30,7 @@ class Isolation(unittest.TestCase):
         self.assertEqual(cases('web', 'host', 'web'), cases('host', 'web'))
         self.assertEqual(cases('enhanced'), ['unit', 'enhanced'])
         self.assertNotIn('smoke', cases('all'))
+        self.assertNotIn('sdk', cases('all'))
         self.assertRaises(RuntimeError, cases, 'invalid')
 
     def test_content_not_name_and_private_writes(self):

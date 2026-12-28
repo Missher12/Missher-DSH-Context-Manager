@@ -11,13 +11,13 @@ import { isDeepStrictEqual } from 'node:util'
 import { CompactionId, ManualCompactionError, compactCheckpointSource, toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, Message, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, Message, RequestMessage, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { TokenMeter, TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 
 export interface SummaryInput {
-  readonly messages: readonly Message[]
+  readonly messages: readonly RequestMessage[]
   readonly tools?: readonly ToolSchema[]
   /** Local provenance, never sent to the provider. */
   readonly sourceSeqs?: readonly SessionSeq[]

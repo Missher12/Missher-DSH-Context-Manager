@@ -25,7 +25,7 @@ INPUTS = ['src', 'rust/src', 'rust/Cargo.toml', 'rust/Cargo.lock', 'scripts/buil
           'scripts/write-artifact.mjs', 'tsconfig.json', 'tsconfig.client.json', PACKAGE,
           'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'README.md', 'README.en.md', 'LICENSE',
           'THIRD_PARTY_NOTICES.md', 'docs/images', 'COMPATIBILITY.json', 'cordis.patch.yml']
-CASES = {'self': 1, 'native': 65, 'types': 8, 'smoke': 16, 'host': 32, 'asar': 16,
+CASES = {'self': 1, 'native': 65, 'types': 8, 'smoke': 16, 'sdk': 16, 'host': 32, 'asar': 16,
          'clock': 50, 'web': 85, 'unit': 135, 'enhanced': 24}
 WEB = {'web', 'host', 'clock'}
 
@@ -92,12 +92,15 @@ def recipe():
 
 def host_inputs(cases):
     data = {}
-    if WEB.intersection(cases) or 'unit' in cases:
+    if WEB.intersection(cases) or {'unit', 'sdk'}.intersection(cases):
         sdk = external('CM_SDK')
         data['sdk'] = {name: tree(sdk / 'node_modules/@deepseek-ai' / name)
                        for name in ('dsh', 'dsh-app-boot', 'dsh-agent-loop', 'dsh-api-session-controller',
                                     'dsh-official-bundles', 'dsh-agent', 'dsh-compaction')}
-        data['lock'] = digest(sdk / 'pnpm-lock.yaml') if (sdk / 'pnpm-lock.yaml').is_file() else None
+        data['lock'] = {f: digest(sdk / f) for f in ('pnpm-lock.yaml', 'package-lock.json') if (sdk / f).is_file()}
+        if WEB.intersection(cases):
+            data['client'] = {name: digest(sdk / 'node_modules/@deepseek-ai' / name / 'lib/client.js')
+                              for name in ('dsh-client-ui-primitives', 'dsh-client-ui-conversation')}
     if 'unit' in cases:
         data['prior'] = tree(external('DSH_CONTEXT_PREVIOUS_SOURCE').parent)
     if 'asar' in cases:
@@ -224,7 +227,7 @@ def build(cache, recipe_data, target):
 def cases_for(args):
     requested=set(args.cases)
     if requested=={'all'}:
-        requested=set(CASES)-{'smoke'}
+        requested=set(CASES)-{'smoke','sdk'}
     check(requested.issubset(CASES),'Unknown case')
     if 'enhanced' in requested:
         requested.add('unit')
@@ -325,6 +328,9 @@ def run_one(mode, case, artifact, target, batch):
                        DSH_CONTEXT_HOST_INTEGRATION='1', DSH_CONTEXT_HOST_REQUIRE_RC4='1',
                        DSH_CONTEXT_HOST_SOURCE='node_modules/@deepseek-ai/dsh-app-boot')
             cmd.extend(sorted(str(f.relative_to(repo)) for f in (repo/'tests').glob('*.test.mjs')))
+        elif mode=='sdk':
+            env['DSH_CONTEXT_030_HOST'] = str(external('CM_SDK') / 'node_modules/@deepseek-ai/dsh')
+            cmd.append('tests/host-030.test.mjs')
         elif mode=='smoke':
             cmd.extend('tests/'+v+'.test.mjs' for v in ('context-v3','working-set-wasm','session-cost'))
         elif mode=='asar':
@@ -339,7 +345,7 @@ def results(batch,cases):
     passed=set()
     skipped=set()
     totals={}
-    for name in ['unit','smoke','enhanced','asar']:
+    for name in ['unit','smoke','sdk','enhanced','asar']:
         if name not in cases:
             continue
         text=(batch/name/('enhanced.log' if name=='enhanced' else 'run.log')).read_text()

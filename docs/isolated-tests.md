@@ -12,6 +12,9 @@ npm run isolated -- --run
 # 快速回归，覆盖费用、搜索、工作集和隔离机制
 npm run isolated -- --run self native types smoke
 
+# 指定单个官方 SDK，复核准入、停止通知、用量、界面和队列
+npm run isolated -- --run sdk web
+
 # 完整验收。环境变量见下表
 npm run isolated -- all
 npm run isolated -- --run all
@@ -26,7 +29,7 @@ npm run isolated -- --run --retest web
 
 | 项目 | 变量 | 内容 |
 | --- | --- | --- |
-| host、unit、clock、web | CM_SDK | 安装了官方 0.3.0-rc.4 与宿主模块的开发目录，含 node_modules |
+| host、sdk、unit、clock、web | CM_SDK | 官方 0.3.0-rc.4 或 0.4.0-rc.1 的安装目录，含 node_modules 和锁文件。完整旧版迁移套件用 0.3.0-rc.4 |
 | unit | DSH_CONTEXT_PREVIOUS_SOURCE | 用于升级回归的旧版 src/summary-operations.ts，保留同目录源码 |
 | enhanced | DSH_ENHANCED_SDK | 已编译、具备压缩扩展接口的 DSH 源码检出目录，含 apps/cli、pnpm-lock.yaml 和工作区依赖 |
 | asar | CM_ELECTRON、CM_ELECTRON_ASAR | Electron 可执行文件和对应的 app.asar，测试以 Node 模式启动 |

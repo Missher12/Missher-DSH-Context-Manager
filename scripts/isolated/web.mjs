@@ -8,9 +8,9 @@ import {setTimeout as pause} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 const mode=process.argv[2]==='web'?'full':process.argv[2]
 assert(['full','host','clock'].includes(mode))
-const major='rc4', kind='candidate'
+const kind='candidate'
 const root=process.env.TEST_ROOT, sdk=process.env.SDK, dir=join(root,'dsh/profiles/web')
-const name='@missher/dsh-context-manager', hostVersion='0.3.0-rc.4'
+const name='@missher/dsh-context-manager'
 const archive=process.env.CM_PACKAGE, anchor=join(sdk,'node_modules/@deepseek-ai/dsh/package.json')
 const pkg=join(dir,'node_modules',name)
 const json=file=>JSON.parse(fs.readFileSync(file))
@@ -18,8 +18,10 @@ const record=(file,o)=>fs.writeFileSync(join(root,file),JSON.stringify(o,null,2)
 const digest=f=>createHash('sha256').update(fs.readFileSync(f)).digest('hex')
 assert(process.env.LOCAL_MOCK_ONLY==='local-only'&&process.env.DSH_HOME===join(root,'dsh')&&process.env.HOME===join(root,'home'))
 const req=createRequire(anchor)
-assert.equal(json(anchor).version,hostVersion)
+const hostVersion=json(anchor).version, major=hostVersion
+assert(['0.3.0-rc.4','0.4.0-rc.1'].includes(hostVersion))
 const boot=await import(req.resolve('@deepseek-ai/dsh-app-boot'))
+assert.equal(boot.getDshRuntimeVersion(),hostVersion)
 const {PROFILE_TEMPLATES}=await import(req.resolve('@deepseek-ai/dsh-official-bundles'))
 boot.initProfile(dir,PROFILE_TEMPLATES.web.bundles)
 const manifest=json(join(pkg,'package.json')), version=manifest.version
@@ -120,7 +122,7 @@ async function run(){
  await probe({browser,origin,cookie,local,record,root,rpc,mode})
 }
 let code=0
-try{await run();console.log('PASS',major,kind,mode)}
+try{await run()}
 catch(e){code=1;console.log(String(e.stack).replace(/https?:\/\/\S+/g,'[url]').replace(/(cookie|token|secret|password)=\S+/gi,'[private]').slice(0,1350))}
 finally{
  const closing=browser?.close()
@@ -131,4 +133,9 @@ finally{
  const stop={hostStopped:!child||ended,exit:child?.exitCode,signal:child?.signalCode,modelStopped:!mock?.listening,browserClosed:!browser?.isConnected(),code}
  console.log('shutdown',JSON.stringify(stop));record('shutdown.json',stop)
 }
+if(!code && mode==='full' && !process.env.HUB_TEST){
+ const {verifyQueue}=await import('./verify-queue.mjs')
+ record('queue-replay.json',verifyQueue(root))
+}
+if(!code)console.log('PASS',major,kind,mode)
 process.exit(code)

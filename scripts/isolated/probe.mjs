@@ -21,7 +21,16 @@ const settings=async()=>{await button('账号菜单').click()
  await page.getByText('上下文管理',{exact:true}).first().click()
  await page.locator('.cm-settings-form').waitFor()
  await pause()}
-const view=async(width,colorScheme)=>{await page.emulateMedia({colorScheme});await page.setViewportSize({width,height:940});await pause(330)}
+const view=async(width,colorScheme)=>{
+  await page.emulateMedia({colorScheme})
+  await page.setViewportSize({width,height:940})
+  // DSH applies system appearance asynchronously. Check the host, not just Chromium.
+  await page.waitForFunction(({width,dark})=>innerWidth===width &&
+    matchMedia('(prefers-color-scheme: dark)').matches===dark &&
+    document.body.hasAttribute('data-ds-dark-theme')===dark,
+    {width,dark:colorScheme==='dark'},{timeout:6000})
+  await pause(330)
+}
 const rows=[], palettes=[]
 async function checkPalette(){
  const result=await page.locator(inspectRoot).evaluate(el=>{
@@ -223,7 +232,8 @@ const checked=async selector=>await page.locator(selector).first().isVisible()
  let task
  for(let i=1;i<=6;i++){
    task='CTX-task'+i
-   const body=Array.from({length:185},(_,n)=>'第'+i+'轮记录 '+n+'。Test local context manager, keep '+(n+301)+' items, no external action.').join('\n')
+   // Cross the pre-request gate in one step before Basic can compact between turns.
+   const body=Array.from({length:i===4?365:185},(_,n)=>'第'+i+'轮记录 '+n+'。Test local context manager, keep '+(n+301)+' items, no external action.').join('\n')
    const prev=local.requests.length
    await send(task+' 合成进度记录。\n'+body)
    await wait(()=>local.requests.length>prev,'next request')

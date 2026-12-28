@@ -4,16 +4,16 @@
 
 <p><img src="../docs/images/cover-v2.png" alt="Context Manager · 上下文管理（品牌插画）" width="100%"></p>
 
-<p><strong>已支持 DSH（0.3.0-rc.4），同时兼容 0.3.0-rc.3 和 rc.2</strong></p>
+<p><strong>支持 DSH 0.4.0-rc.1，继续兼容 0.3.0-rc.4、rc.3 和 rc.2</strong></p>
 
-<p>DSH 0.3.0-rc.4 是<a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4">官方预发布版</a>。3.0.0 用 Rust/WASM 处理上下文规划、检索和批量计费。仅为 DeepSeek 官方渠道显示高峰期、低谷期和费用估算。混合会话只累计官方部分，所有渠道的 Token 用量和上下文统计均保留。</p>
+<p>DSH 0.4.0-rc.1 是<a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1">官方预发布版</a>。3.0.1 用 Rust/WASM 处理上下文规划、检索和批量计费。仅为 DeepSeek 官方渠道显示高峰期、低谷期和费用估算。混合会话只累计官方部分，所有渠道的 Token 用量和上下文统计均保留。</p>
 
 <p>如果最新任务、系统指令或附件太长，且没有可安全压缩的历史，插件会保留任务原文并停止本次请求。可缩短输入、减少附件，或换用上下文窗口更大的模型。</p>
 
 <p>整理较早历史，让长会话带着任务目标继续。</p>
 
 <p>
-  <a href="https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-3.0.0-4D6BFE?style=flat-square" alt="版本 3.0.0"></a>
+  <a href="https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v3.0.1"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-3.0.1-4D6BFE?style=flat-square" alt="版本 3.0.1"></a>
   <a href="https://github.com/Missher12/Missher-DSH-Context-Manager"><img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E4%B8%AD%E6%96%87-4D6BFE?style=flat-square" alt="文档: 中文"></a>
   <a href="https://github.com/Missher12/Missher-DSH-Context-Manager/blob/main/LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-6B7280?style=flat-square" alt="许可: MIT"></a>
 </p>
@@ -25,7 +25,7 @@
 ---
 
 <!-- current-source -->
-当前版本为 **3.0.0**。
+当前版本为 **3.0.1**。
 <!-- /current-source -->
 
 ## 功能一览
@@ -39,7 +39,7 @@
 
 ## 快速开始
 
-1. 下载 [3.0.0 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v3.0.0/missher-dsh-context-manager-3.0.0.tgz)。
+1. 下载 [3.0.1 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v3.0.1/missher-dsh-context-manager-3.0.1.tgz)。
 2. 等任务完成后，在 DSH **插件 → 添加插件** 中安装并启用。正常退出并重新打开 DSH，确认「上下文管理」显示「自动压缩已就绪」。
 3. 在 **设置 → 上下文管理** 调整策略，在会话 **上下文** 页查看结果。
 

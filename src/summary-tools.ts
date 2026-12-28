@@ -1,4 +1,4 @@
-import type { Message } from '@deepseek-ai/dsh-llm'
+import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { Policy } from './policy.ts'
 import { reduceText } from './reducer.ts'
 
@@ -9,14 +9,14 @@ const unsafe = /dsh-spill|dsh-context-archive|Read the full result from|output w
  * Ephemeral summary input only. A duplicate may refer only to an intact
  * earlier result in this very request. Never look up another span or session.
  */
-export function summaryMessages(messages: readonly Message[], policy: Limits, cachedTokens: number,
-  estimate: (message: Message) => number): readonly Message[] {
+export function summaryMessages(messages: readonly RequestMessage[], policy: Limits, cachedTokens: number,
+  estimate: (message: RequestMessage) => number): readonly RequestMessage[] {
   if (policy.toolResultsMode === 'off') return messages
   const calls = new Map<string, { name: string; args: string }>()
   const originals = new Map<string, Map<string, number>>()
   const bounds = { maxInputChars: policy.toolResultsMaxChars, minSavingsChars: policy.toolResultsMinSavings }
   let prefix = 0, ordinal = 0
-  return messages.map((message): Message => {
+  return messages.map((message): RequestMessage => {
     const cached = prefix < cachedTokens
     if (cached) prefix += estimate(message)
     if (message.role === 'assistant') {

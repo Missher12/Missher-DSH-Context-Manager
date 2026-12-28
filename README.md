@@ -1,8 +1,8 @@
 # Missher DSH Context Manager
 
-**已支持 DSH [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)（预发布版），同时保留 0.3.0-rc.3 和 rc.2 兼容性。**
+**支持 DSH [0.4.0-rc.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)，继续兼容 0.3.0-rc.4、rc.3 和 rc.2。**
 
-3.0.0 用 Rust/WASM 执行上下文规划、长列表搜索与批量费用核算，消息发送和写入仍由 DSH 负责。仅为 DeepSeek 官方渠道显示高峰期、低谷期和费用估算。混合会话只累计官方部分，所有渠道的 Token 用量和上下文统计均保留。
+3.0.1 用 Rust/WASM 执行上下文规划、长列表搜索与批量费用核算，消息发送和写入仍由 DSH 负责。仅为 DeepSeek 官方渠道显示高峰期、低谷期和费用估算。混合会话只累计官方部分，所有渠道的 Token 用量和上下文统计均保留。
 
 如果最新任务、系统指令或附件太长，且没有可安全压缩的历史，插件会保留任务原文并停止本次请求。可缩短输入、减少附件，或换用上下文窗口更大的模型。
 
@@ -10,7 +10,7 @@
 
 **高质量压缩，让长会话继续任务。**
 
-中文 · [English](./README.en.md) · [下载 / Release](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v3.0.0) · [反馈](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
+中文 · [English](./README.en.md) · [下载 / Release](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/tag/v3.0.1) · [反馈](https://github.com/Missher12/Missher-DSH-Context-Manager/issues)
 
 ![上下文总览：容量、变化趋势、压缩结果与摘要](./docs/images/context-compaction-overview.png)
 
@@ -62,7 +62,7 @@ flowchart LR
 
 ## 三步开始
 
-1. 下载 [3.0.0 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v3.0.0/missher-dsh-context-manager-3.0.0.tgz)。
+1. 下载 [3.0.1 安装包](https://github.com/Missher12/Missher-DSH-Context-Manager/releases/download/v3.0.1/missher-dsh-context-manager-3.0.1.tgz)。
 2. 等任务结束后，在 **DSH 插件管理** 中安装并启用。正常退出并重新打开 DSH，让压缩模块加载新版本。
 3. 在 **设置 → 上下文管理** 调整策略，在会话的 **上下文** 页查看结果。
 

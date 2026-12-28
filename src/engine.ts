@@ -7,7 +7,7 @@ import { BasicCompactionEngine, type BasicCompactionConfig } from '@deepseek-ai/
 import { CONTEXT_BASIC_IDLE_SIDECAR } from './compatibility.ts'
 import { ManualCompactionError, toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction'
 import { BlockAssembler, isAgentLoopRequest, LlmError, createUserMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, Message, ContentBlock, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, RequestMessage, Message, ContentBlock, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
@@ -204,7 +204,7 @@ export class ContextEngine extends BasicCompactionEngine {
   private readonly lifetime = new AbortController()
   private readonly activeSummaries = new Set<Promise<unknown>>()
   private readonly summaryAborts = new WeakMap<Agent, AbortController>()
-  /** First typed external interruption of the active summary, consumed by request-error. */
+  /** First typed external interruption of the active summary, consumed by the request gate. */
   private readonly summaryInterruptions = new WeakMap<Agent, SummaryInterruption>()
   private startupReady: ReturnType<typeof startupProof> = {ready:false,reason:'启动尚未核验'}
   private readonly fallbackTransportScope: string
@@ -380,11 +380,18 @@ export class ContextEngine extends BasicCompactionEngine {
       }
       if (gate) { yield { type: 'finish', reason: { kind: 'error', failure: gate } }; return }
       yield* next()
-    }, true)
+    }, { prepend: true })
 
     // Own local failures before llm-retry (including its unbounded 'always' mode).
-    ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
-      if (!engine.owns(agent)) return next()
+    // 0.4 sends every outcome to request-finish. Earlier hosts dispatch
+    // request-error only. Register both seams, but process only our two
+    // local pre-provider failures. The loop owns the next attempt and inbox.
+    type Failure = { code?: string }
+    type Attempt = { agent: Agent; signal: AbortSignal; failure?: Failure; reason?: { kind: string; failure?: Failure } }
+    type Next = () => Promise<{ kind: 'retry' } | undefined>
+    type Listener = (attempt: Attempt, next: Next) => ReturnType<Next>
+    const gateFailure: Listener = async ({ agent, failure, signal }, next) => {
+      if (!failure || !engine.owns(agent)) return next()
       if (failure.code === BLOCKED) return undefined
       // Only this plugin's dedicated pre-provider failures enter its retry path.
       // Provider overflow codes belong to the active provider and must keep the
@@ -487,7 +494,16 @@ export class ContextEngine extends BasicCompactionEngine {
         engine.summaryTriggers.delete(agent)
         engine.summaryInterruptions.delete(agent)
       }
-    }, true)
+    }
+    const events = ctx as unknown as {
+      on(name: 'agent/request-error' | 'agent/request-finish', fn: Listener, options: { prepend: true }): void
+    }
+    events.on('agent/request-error', gateFailure, { prepend: true })
+    events.on('agent/request-finish', (attempt, next) => {
+      const reason = attempt.reason
+      if (reason?.kind !== 'error' || attempt.signal.aborted) return next()
+      return gateFailure({ ...attempt, failure: reason.failure }, next)
+    }, { prepend: true })
   }
 
   private owns(agent: Agent): boolean {
@@ -1592,15 +1608,20 @@ export class ContextEngine extends BasicCompactionEngine {
       const origin = previous?.type === 'assistant/message' && previous.data.message.source
       const cached = origin && origin.kind === 'model' && origin.provider === config.provider && origin.model === config.model
         ? previous.data.usage?.cacheReadTokens ?? 0 : 0
-      const projected = summaryMessages(input.messages, policy, cached, message => this.ctx.tokenMeter.estimateMessage(message))
+      // 0.4 may insert an identity-free omission notice. Meter it with a
+      // transient envelope only. Never invent a session event or a source
+      // sequence, or substitute the envelope in the provider request.
+      const estimate = (m: RequestMessage) => this.ctx.tokenMeter.estimateMessage(
+        m.id === undefined ? createUserMessage({ content: m.content, source: { kind: 'user' } }) : m)
+      const projected = summaryMessages(input.messages, policy, cached, estimate)
       const prompt = (text: string) => ({ role: 'user' as const, content: [{ type: 'text' as const, text }] })
       const promptTokens = (text: string) => this.ctx.tokenMeter.estimateMessage(createUserMessage({
         content: prompt(text).content, source: { kind: 'user' },
       }))
       let messages = [...projected, prompt(instruction)]
       // Keep the unmodified admission bound even for shorter summaries.
-      const systemTokens = input.messages.filter(message => message.role === 'system').reduce((total, message) => total + this.ctx.tokenMeter.estimateMessage(message), 0)
-      const selectedTokens = input.messages.filter(message => message.role !== 'system').reduce((total, message) => total + this.ctx.tokenMeter.estimateMessage(message), 0)
+      const systemTokens = input.messages.filter(message => message.role === 'system').reduce((total, message) => total + estimate(message), 0)
+      const selectedTokens = input.messages.filter(message => message.role !== 'system').reduce((total, message) => total + estimate(message), 0)
       const instructionTokens = promptTokens(instruction)
       const plannedSummaryInput = systemTokens + Math.max(selectedTokens, plan?.tokens ?? 0) + instructionTokens
         + (input.tools ? Math.ceil(JSON.stringify(input.tools).length / 3) : 0)

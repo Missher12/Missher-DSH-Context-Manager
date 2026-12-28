@@ -129,8 +129,10 @@ export class IdleCompactor {
       entry.release()
       this.entries.delete(agent)
     })
-    ctx.on('workspace/session-stop', ({ sessionId }) => {
-      for (const [agent, entry] of this.entries) if (agent.id === sessionId) this.invalidate(entry, 'stopped', '会话已停止，本轮不再整理')
+    ctx.on('workspace/session-stop', payload => {
+      const { sessionId, sessionIds } = payload as { sessionId?: string; sessionIds?: readonly string[] }
+      const stopped = new Set(sessionIds ?? (sessionId ? [sessionId] : []))
+      for (const [agent, entry] of this.entries) if (stopped.has(agent.id)) this.invalidate(entry, 'stopped', '会话已停止，本轮不再整理')
     })
     ctx.on('context-manager/budget-changed', (id, route) => {
       const agent = ctx.agents.get(id)
