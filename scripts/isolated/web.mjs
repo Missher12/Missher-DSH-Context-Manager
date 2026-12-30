@@ -19,7 +19,7 @@ const digest=f=>createHash('sha256').update(fs.readFileSync(f)).digest('hex')
 assert(process.env.LOCAL_MOCK_ONLY==='local-only'&&process.env.DSH_HOME===join(root,'dsh')&&process.env.HOME===join(root,'home'))
 const req=createRequire(anchor)
 const hostVersion=json(anchor).version, major=hostVersion
-assert(['0.3.0-rc.4','0.4.0-rc.1'].includes(hostVersion))
+assert(['0.3.0-rc.4','0.4.0-rc.1','0.4.0-rc.2','0.4.1-alpha.1'].includes(hostVersion))
 const boot=await import(req.resolve('@deepseek-ai/dsh-app-boot'))
 assert.equal(boot.getDshRuntimeVersion(),hostVersion)
 const {PROFILE_TEMPLATES}=await import(req.resolve('@deepseek-ai/dsh-official-bundles'))

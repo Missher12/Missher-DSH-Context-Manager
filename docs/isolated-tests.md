@@ -29,7 +29,7 @@ npm run isolated -- --run --retest web
 
 | 项目 | 变量 | 内容 |
 | --- | --- | --- |
-| host、sdk、unit、clock、web | CM_SDK | 官方 0.3.0-rc.4 或 0.4.0-rc.1 的安装目录，含 node_modules 和锁文件。完整旧版迁移套件用 0.3.0-rc.4 |
+| host、sdk、unit、clock、web | CM_SDK | 官方 0.3.0-rc.4、0.4.0-rc.1、0.4.0-rc.2 或 0.4.1-alpha.1 的安装目录，含 node_modules 和锁文件。完整旧版迁移套件用 0.3.0-rc.4 |
 | unit | DSH_CONTEXT_PREVIOUS_SOURCE | 用于升级回归的旧版 src/summary-operations.ts，保留同目录源码 |
 | enhanced | DSH_ENHANCED_SDK | 已编译、具备压缩扩展接口的 DSH 源码检出目录，含 apps/cli、pnpm-lock.yaml 和工作区依赖 |
 | asar | CM_ELECTRON、CM_ELECTRON_ASAR | Electron 可执行文件和对应的 app.asar，测试以 Node 模式启动 |

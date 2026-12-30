@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url'
 // Set this to the installed @deepseek-ai/dsh package directory. Keep 0.2's
 // dev dependencies available for the original host and migration tests.
 const host = process.env.DSH_CONTEXT_030_HOST
+const hosts04 = ['0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1']
 test('0.3 / 0.4 host admits the shipped package and replays each pressure cut without writing a Session', {
   skip: host ? false : 'Set DSH_CONTEXT_030_HOST to the supported 0.3 or 0.4 DSH package directory',
 }, async t => {
@@ -24,7 +25,7 @@ test('0.3 / 0.4 host admits the shipped package and replays each pressure cut wi
   const { evaluatePluginCompatibility, getDshRuntimeVersion } = await fromHost('@deepseek-ai/dsh-app-boot')
   const installed = JSON.parse(readFileSync(resolve(host, 'package.json')))
   assert.equal(installed.name, '@deepseek-ai/dsh')
-  assert.ok(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.4.0-rc.1'].includes(installed.version))
+  assert.ok(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', ...hosts04].includes(installed.version))
   assert.equal(getDshRuntimeVersion(), installed.version)
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)))
   assert.equal(evaluatePluginCompatibility(manifest), undefined)
@@ -33,11 +34,32 @@ test('0.3 / 0.4 host admits the shipped package and replays each pressure cut wi
   assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.2'), undefined)
   assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.3'), undefined)
   assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.4'), undefined)
-  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.4.0-rc.1'), undefined)
-  assert.ok(evaluatePluginCompatibility(manifest, {}, '0.4.0-rc.2'))
+  for (const version of hosts04) {
+    assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version)
+  }
+  for (const version of ['0.4.0-rc.3', '0.4.1-alpha.2', '0.4.0', '0.4.1']) {
+    assert.ok(evaluatePluginCompatibility(manifest, {}, version), version)
+  }
   assert.ok(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.5'))
   assert.ok(evaluatePluginCompatibility(manifest, {}, '0.3.0'))
   await import(pathToFileURL(resolve(dir, 'lib/index.js')).href)
+  const { requestBoundContextWindow: bound } = await import(pathToFileURL(resolve(dir, 'lib/engine.js')).href)
+  await t.test('use the request window only for the same provider and model', () => {
+    const route = { provider: 'synthetic', model: 'one' }
+    const context = { ...route, contextWindow: 64000 }
+    const session = { requestHeader: () => ({ config: route }), requestContext: () => context }
+    assert.equal(bound(session, route, 200000), 64000)
+    for (const field of ['provider', 'model']) {
+      const other = { ...route, [field]: 'other' }
+      assert.equal(bound({ ...session, requestHeader: () => ({ config: other }) }, route, 200000), 200000)
+      assert.equal(bound({ ...session, requestContext: () => ({ ...context, ...other }) }, route, 200000), 200000)
+    }
+    for (const contextWindow of [0, -1, 1.5, Infinity, NaN, null, '65536', Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal(bound({ ...session, requestContext: () => ({ ...route, contextWindow }) }, route, 200000), 200000)
+    }
+    assert.equal(bound({}, route, 200000), 200000)
+    assert.equal(bound({ ...session, requestHeader: () => { throw Error('fixture') } }, route, undefined), undefined)
+  })
   const { pressureHistory } = await import(pathToFileURL(resolve(dir, 'lib/inspector.js')).href)
   const { Context } = await fromHost('@deepseek-ai/cordis')
   await t.test('session stop only cancels the specified idle jobs', async t => {
@@ -57,7 +79,7 @@ test('0.3 / 0.4 host admits the shipped package and replays each pressure cut wi
     for (const id of ['first', 'second', 'other']) await hub.parallel('agent/status', { agent: { id }, status: 'running' })
     const reason = id => reads.get(id)().reasonCode
     assert.equal(reads.size, 3)
-    const batch = installed.version === '0.4.0-rc.1'
+    const batch = hosts04.includes(installed.version)
     const payload = batch ? { sessionIds: ['first', 'second', 'second', 'unknown'] } : { sessionId: 'first' }
     for (let i = 0; i < 2; i++) {
       await hub.parallel('workspace/session-stop', payload)
@@ -96,7 +118,7 @@ test('0.3 / 0.4 host admits the shipped package and replays each pressure cut wi
   assert.deepEqual(history(1), points.slice(0, 1))
   assert.equal(history(0)[0].tokens, null)
   assert.throws(() => pressureHistory(ctx.sessionProjections, observation, 3, AbortSignal.abort()), { name: 'AbortError' })
-  if (['0.3.0-rc.4', '0.4.0-rc.1'].includes(installed.version)) await t.test('live display reuses only unchanged text and reprices attachments', async t => {
+  if (['0.3.0-rc.4', ...hosts04].includes(installed.version)) await t.test('live display reuses only unchanged text and reprices attachments', async t => {
     const { ArraySessionData } = await fromHost('@deepseek-ai/dsh-session-data')
     const { SessionStore } = await fromHost('@deepseek-ai/dsh-session-store')
     const { SessionQueryEngine } = await fromHost('@deepseek-ai/dsh-session-query')
